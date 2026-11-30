@@ -6,6 +6,8 @@ import os
 import pathlib
 import subprocess
 import sys
+import threading
+import time
 import wave
 
 
@@ -28,6 +30,61 @@ def speaker_monitor():
                        if len(line.split('\t')) > 1):
         raise RuntimeError('The current speaker output has no monitor source')
     return monitor
+
+
+def microphone_source(configured=None):
+    """Pin a physical/virtual microphone, never the speaker monitor."""
+    source = (configured or subprocess.check_output(
+        ['pactl', 'get-default-source'], text=True, timeout=3)).strip()
+    sources = subprocess.check_output(['pactl', 'list', 'short', 'sources'],
+                                      text=True, timeout=3)
+    names = {line.split('\t')[1] for line in sources.splitlines()
+             if len(line.split('\t')) > 1}
+    if source not in names or source.endswith('.monitor'):
+        raise RuntimeError('Select a microphone source rather than a speaker monitor')
+    return source
+
+
+def capture_routes(pids):
+    """Return source-output index and actual source name for our recorder PIDs."""
+    sources = json.loads(subprocess.check_output(
+        ['pactl', '--format=json', 'list', 'sources'], text=True, timeout=3))
+    names = {item['index']: item['name'] for item in sources}
+    outputs = json.loads(subprocess.check_output(
+        ['pactl', '--format=json', 'list', 'source-outputs'], text=True, timeout=3))
+    wanted = {str(pid) for pid in pids}
+    return {int(item['properties']['application.process.id']):
+            (item['index'], names.get(item['source']))
+            for item in outputs
+            if item.get('properties', {}).get('application.process.id') in wanted}
+
+
+def move_capture(index, source):
+    subprocess.run(['pactl', 'move-source-output', str(index), source],
+                   check=True, timeout=3, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.PIPE)
+
+
+class RequestPacer:
+    """Share spacing and server-requested backoff across meeting STT workers."""
+    def __init__(self, spacing=2.0):
+        self.spacing = spacing
+        self.lock = threading.Lock()
+        self.next_start = 0.0
+
+    def wait(self):
+        while True:
+            with self.lock:
+                now = time.monotonic()
+                delay = self.next_start - now
+                if delay <= 0:
+                    self.next_start = now + self.spacing
+                    return
+            time.sleep(min(delay, 1.0))
+
+    def backoff(self, seconds):
+        with self.lock:
+            self.next_start = max(self.next_start, time.monotonic() + seconds)
 
 
 def speech_turns(pcm, threshold, offset=0.0):
@@ -239,6 +296,65 @@ def remove_checkpoints(session_path):
                 checkpoint.unlink()
         except OSError as error:
             print(f'Could not remove checkpoint {checkpoint.name}: {error}', file=sys.stderr)
+
+
+def digital_duplicate_ranges(microphone_path, speaker_path):
+    """Find long, exactly identical source intervals despite capture-start offset."""
+    with wave.open(str(microphone_path), 'rb') as mic, wave.open(str(speaker_path), 'rb') as speaker:
+        if (mic.getframerate(), speaker.getframerate(), mic.getsampwidth(),
+                speaker.getsampwidth()) != (RATE, RATE, 2, 2):
+            return []
+        frames = min(mic.getnframes(), speaker.getnframes())
+        lag = None
+        for fraction in (.1, .25, .5, .75, .9):
+            position = int(frames * fraction)
+            if position + RATE * 2 >= frames:
+                continue
+            speaker.setpos(position)
+            reference = speaker.readframes(RATE // 5)
+            if audioop.rms(reference, 2) < 100:
+                continue
+            left = max(0, position - RATE)
+            mic.setpos(left)
+            window = mic.readframes(RATE * 2 + RATE // 5)
+            found = window.find(reference)
+            if found < 0 or found % 2:
+                continue
+            candidate = left + found // 2 - position
+            if position + candidate < 0 or position + candidate + RATE * 2 > mic.getnframes():
+                continue
+            mic.setpos(position + candidate)
+            speaker.setpos(position)
+            if mic.readframes(RATE * 2) == speaker.readframes(RATE * 2):
+                lag = candidate
+                break
+        if lag is None:
+            return []
+
+        speaker_start = max(0, -lag)
+        microphone_start = max(0, lag)
+        count = min(speaker.getnframes() - speaker_start,
+                    mic.getnframes() - microphone_start)
+        mic.setpos(microphone_start)
+        speaker.setpos(speaker_start)
+        ranges = []
+        run_start = None
+        elapsed = 0
+        while elapsed < count:
+            block = min(RATE, count - elapsed)
+            same = mic.readframes(block) == speaker.readframes(block)
+            if same and run_start is None:
+                run_start = elapsed
+            elif not same and run_start is not None:
+                if elapsed - run_start >= RATE * 3:
+                    ranges.append(((speaker_start + run_start) / RATE,
+                                   (speaker_start + elapsed) / RATE))
+                run_start = None
+            elapsed += block
+        if run_start is not None and elapsed - run_start >= RATE * 3:
+            ranges.append(((speaker_start + run_start) / RATE,
+                           (speaker_start + elapsed) / RATE))
+        return ranges
 
 
 def render_transcript(turns):

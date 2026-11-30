@@ -25,6 +25,7 @@ import uuid
 import unicodedata
 import wave
 import meeting
+import meeting_cleanup
 
 import gi
 gi.require_version('Gtk', '3.0')
@@ -96,6 +97,12 @@ PASTE_KEYS = {
     'ctrl+v': ('ctrl+v',),
     'ctrl+shift+v': ('ctrl+shift+v',),
 }
+
+
+class AzureRateLimitError(RuntimeError):
+    def __init__(self, message, retry_after):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 def load_config():
@@ -417,14 +424,18 @@ def history_page(page, root=HISTORY, timings_path=TIMINGS):
     items = []
     for path in sessions[page * HISTORY_PAGE_SIZE:(page + 1) * HISTORY_PAGE_SIZE]:
         try:
+            metadata = json.loads((path / 'metadata.json').read_text(encoding='utf-8'))
             displayed = path / 'formatted.txt'
+            if isinstance(metadata, dict) and metadata.get('meeting_mode'):
+                cleaned = path / 'meeting-clean.txt'
+                if cleaned.is_file():
+                    displayed = cleaned
             if not displayed.is_file():
                 displayed = path / 'grammar.txt'
             if not displayed.is_file():
                 displayed = path / 'transcript.txt'
             transcript = normalize_transcript_for_display(
                 displayed.read_text(encoding='utf-8').rstrip('\n'))
-            metadata = json.loads((path / 'metadata.json').read_text(encoding='utf-8'))
         except (OSError, ValueError):
             continue
         timing = timings.get(path.name, {})
@@ -460,6 +471,7 @@ class Session:
         self.meeting_results = {}
         self.meeting_lock = threading.Lock()
         self.meeting_turn_count = 0
+        self.meeting_pacer = meeting.RequestPacer() if meeting_mode else None
         self.enter_mode = 'off'
         self.enter_mode_revision = 0
         self.events = (self.path / 'events.jsonl').open('a', buffering=1)
@@ -487,6 +499,8 @@ class Session:
             'started': self.started, 'ended': getattr(self, 'ended', None),
             'model': DEPLOYMENT, 'endpoint': AZURE_ENDPOINT, 'status': self.status,
             'initial_mode': self.mode, 'meeting_mode': self.meeting_mode,
+            'microphone_source': getattr(self, 'microphone_source', None),
+            'speaker_monitor': getattr(self, 'speaker_monitor', None),
             'format_requested': self.format_requested,
             'grammar_requested': self.grammar_requested},
                     indent=2) + '\n'
@@ -523,6 +537,9 @@ class Session:
     def set_grammar_text(self, text):
         atomic_text(self.path / 'grammar.txt', text + '\n')
         self.event('grammar', chars=len(text))
+
+    def set_meeting_clean_text(self, text):
+        self.event('meeting_clean_saved', characters=len(text))
 
     def transcript(self):
         return self.final_text
@@ -1907,6 +1924,8 @@ class Dictation:
                 raise RuntimeError('Set azure_endpoint in the user config or AZURE_OPENAI_ENDPOINT')
             key = api_key()
             monitor = meeting.speaker_monitor() if self.meeting_button.get_active() else None
+            mic_source = meeting.microphone_source(
+                CONFIG.get('meeting_microphone_source')) if monitor else None
             if self.mode == 'cursor':
                 current = focused_accessible()
                 if current is not None and not self.window.has_toplevel_focus():
@@ -1916,6 +1935,9 @@ class Dictation:
                     self.status.set_text('No caret target · using Buffer')
             self.session = Session(self.mode, meeting_mode=monitor is not None)
             self.session.speaker_monitor = monitor
+            self.session.microphone_source = mic_source
+            if monitor:
+                self.session.write_metadata()
             self.delivery_error = False
             self.stop_event = threading.Event()
             self.cancel_event = threading.Event()
@@ -2004,6 +2026,7 @@ class Dictation:
         azure_seconds = None
         plan = None
         format_seconds = None
+        meeting_cleaned = None
         segments = []
         meeting_pool = None
         join_uncertain = False
@@ -2068,6 +2091,23 @@ class Dictation:
                     transcript, azure_seconds = self._transcribe_file(key, session)
                 transcription_seconds = time.monotonic() - transcription_started
                 session.set_transcript(transcript)
+                if (session.meeting_mode and FORMAT_DEPLOYMENT and
+                        CONFIG.get('meeting_cleanup_enabled', True)):
+                    cleanup_started = time.monotonic()
+                    try:
+                        meeting_cleaned = meeting_cleanup.clean_session(
+                            session.path,
+                            lambda prompt, source: self._rewrite_text(
+                                key, source, prompt, 'meeting cleanup'),
+                            progress=lambda part, total: GLib.idle_add(
+                                self._meeting_cleanup_ui, session, part, total))
+                        session.set_meeting_clean_text(meeting_cleaned)
+                    except Exception as error:
+                        session.event('meeting_cleanup_error', message=str(error))
+                        join_uncertain = True
+                    finally:
+                        session.event('meeting_cleanup_timing',
+                                      seconds=round(time.monotonic() - cleanup_started, 3))
                 plan = ({'message': normalize_transcript_for_display(transcript),
                          'cue': None, 'format_requested': False,
                          'grammar_requested': False, 'format_error': None,
@@ -2075,6 +2115,8 @@ class Dictation:
                         if session.meeting_mode else
                         delivery_plan(transcript, session.allow_hold,
                                       session.format_requested, session.grammar_requested))
+                if meeting_cleaned is not None:
+                    plan['message'] = meeting_cleaned.strip()
                 plan['join_uncertain'] = join_uncertain
                 session.format_requested = plan['format_requested']
                 session.grammar_requested = plan['grammar_requested']
@@ -2291,15 +2333,26 @@ class Dictation:
         folder.mkdir(mode=0o700, exist_ok=True)
 
         def transcribe_turn(number, start, end, label, path):
-            try:
-                text, elapsed = self._transcribe_audio_path(key, path, timeout=90)
-            except Exception:
+            text, elapsed = '[audio could not be transcribed]', 0.0
+            for attempt in range(4):
+                session.meeting_pacer.wait()
                 try:
                     text, elapsed = self._transcribe_audio_path(key, path, timeout=90)
-                except Exception as error:
+                    break
+                except AzureRateLimitError as error:
+                    if attempt < 3:
+                        session.meeting_pacer.backoff(error.retry_after)
+                        session.event('meeting_rate_limited', number=number,
+                                      wait_seconds=error.retry_after)
+                        continue
                     session.event('meeting_turn_error', number=number, source=label,
                                   start=start, end=end, message=str(error))
-                    text, elapsed = '[audio could not be transcribed]', 0.0
+                except Exception as error:
+                    if attempt == 0:
+                        continue
+                    session.event('meeting_turn_error', number=number, source=label,
+                                  start=start, end=end, message=str(error))
+                    break
             meeting.durable_text(path.with_suffix('.txt'), text + '\n')
             session.save_meeting_progress(number, start, label, text)
             session.event('meeting_turn_saved', number=number, source=label,
@@ -2323,7 +2376,7 @@ class Dictation:
                 transcribe_turn, number, start, end, label, path))
 
         try:
-            for device, attribute in ((None, 'audio_proc'),
+            for device, attribute in ((session.microphone_source, 'audio_proc'),
                                       (session.speaker_monitor, 'speaker_proc')):
                 command = ['parec', '--raw', '--format=s16le', '--rate=24000',
                            '--channels=1']
@@ -2336,6 +2389,32 @@ class Dictation:
                 setattr(self, attribute, proc)
                 processes.append(proc)
             session.meeting_offsets = offsets
+
+            async def guard_routes():
+                desired = {self.audio_proc.pid: session.microphone_source,
+                           self.speaker_proc.pid: session.speaker_monitor}
+                warned = False
+                while not stop.is_set():
+                    try:
+                        routes = await asyncio.to_thread(meeting.capture_routes, desired)
+                        for pid, source in desired.items():
+                            route = routes.get(pid)
+                            if route is None:
+                                raise RuntimeError(f'Capture stream {pid} is unavailable')
+                            if route[1] == source:
+                                continue
+                            await asyncio.to_thread(meeting.move_capture, route[0], source)
+                            session.event('meeting_source_restored', pid=pid,
+                                          from_source=route[1], to_source=source)
+                        warned = False
+                    except Exception as error:
+                        if not warned:
+                            session.event('meeting_source_check_error', message=str(error))
+                            GLib.idle_add(self._meeting_source_warning, session)
+                            warned = True
+                    await asyncio.sleep(3)
+
+            guard = asyncio.create_task(guard_routes())
 
             async def read_source(proc, audio, label, threshold, offset):
                 collector = meeting.SpeechCollector(threshold, offset)
@@ -2381,10 +2460,17 @@ class Dictation:
                     if checkpoint_pcm:
                         save_checkpoint(bytes(checkpoint_pcm))
 
-            await asyncio.gather(
-                read_source(self.audio_proc, session.audio, 'You', 65, offsets[0]),
-                read_source(self.speaker_proc, session.speaker_audio, 'Others', 45,
-                            offsets[1]))
+            try:
+                await asyncio.gather(
+                    read_source(self.audio_proc, session.audio, 'You', 65, offsets[0]),
+                    read_source(self.speaker_proc, session.speaker_audio, 'Others', 45,
+                                offsets[1]))
+            finally:
+                guard.cancel()
+                try:
+                    await guard
+                except asyncio.CancelledError:
+                    pass
             for future in checkpoints:
                 future.result()
             return jobs
@@ -2405,6 +2491,17 @@ class Dictation:
                 saved = len(session.meeting_results)
             self.live.set_text(f'✓ {saved} saved')
             self.live.get_style_context().add_class('ld-segment-saved')
+        return False
+
+    def _meeting_cleanup_ui(self, session, part, total):
+        if self.session is session:
+            self.live.set_text(f'✓ {part} / {total}')
+            self.live.get_style_context().add_class('ld-segment-saved')
+        return False
+
+    def _meeting_source_warning(self, session):
+        if self.session is session and self.stop_event is not None and not self.stop_event.is_set():
+            self.status.set_text('Check microphone source · audio still saving')
         return False
 
     def _transcribe_meeting(self, session, jobs):
@@ -2464,6 +2561,14 @@ class Dictation:
                     detail = json.loads(error.read(2048)).get('error', {}).get('message', '')
                 except (ValueError, AttributeError):
                     detail = ''
+                if error.code == 429:
+                    indicated = error.headers.get('Retry-After') if error.headers else None
+                    match = re.search(r'retry after\s+(\d+)\s+seconds?', detail, re.I)
+                    seconds = float(indicated) if indicated and indicated.isdigit() else (
+                        float(match.group(1)) if match else 10.0)
+                    raise AzureRateLimitError(
+                        f'Azure transcription rate limited: {detail or error.reason}',
+                        min(max(seconds, 1.0), 120.0)) from error
                 raise RuntimeError(f'Azure transcription failed ({error.code}): {detail or error.reason}') from error
             except urllib.error.URLError as error:
                 raise RuntimeError(f'Azure transcription connection failed: {error.reason}') from error
@@ -2502,6 +2607,14 @@ class Dictation:
                 detail = json.loads(error.read(2048)).get('error', {}).get('message', '')
             except (ValueError, AttributeError):
                 detail = ''
+            if error.code == 429:
+                indicated = error.headers.get('Retry-After') if error.headers else None
+                match = re.search(r'retry after\s+(\d+)\s+seconds?', detail, re.I)
+                seconds = float(indicated) if indicated and indicated.isdigit() else (
+                    float(match.group(1)) if match else 10.0)
+                raise AzureRateLimitError(
+                    f'Azure {operation} rate limited: {detail or error.reason}',
+                    min(max(seconds, 1.0), 120.0)) from error
             raise RuntimeError(
                 f'Azure {operation} failed ({error.code}): {detail or error.reason}') from error
         except urllib.error.URLError as error:

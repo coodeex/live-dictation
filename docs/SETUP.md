@@ -30,6 +30,8 @@ ${EDITOR:-nano} ~/.config/live-dictation/config.json
 
 Set `azure_endpoint` to your Azure OpenAI resource URL and `deployment` to your `gpt-transcribe` deployment name. To use the optional **✦ Format** or **Grammar** mode, set `format_deployment` to a chat-completions deployment in the same Azure resource; both modes share it. The example points `api_key_file` at `~/.config/live-dictation/azure.env`. Create that file with user-only permissions and add one line, `AZURE_OPENAI_API_KEY=...`:
 
+Meeting transcripts also use `format_deployment` for an optional cleanup pass that merges speaker bleed and keeps a separate raw transcript. Set `meeting_cleanup_enabled` to `false` to skip it. Meeting mode pins the current default microphone source at the start; set `meeting_microphone_source` to a specific PulseAudio/PipeWire source name if you want to use another microphone.
+
 ```bash
 install -m 600 /dev/null ~/.config/live-dictation/azure.env
 ${EDITOR:-nano} ~/.config/live-dictation/azure.env

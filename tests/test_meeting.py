@@ -1,12 +1,15 @@
 """Meeting capture helpers and source-separated transcription without network/audio devices."""
 import os
 import asyncio
+import io
 import json
 import pathlib
+import random
 import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 import wave
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -53,6 +56,46 @@ class MeetingTests(unittest.TestCase):
                 'main.sink\n', '2\tmain.sink.monitor\tpipewire\n']):
             self.assertEqual(meeting.speaker_monitor(), 'main.sink.monitor')
 
+    def test_meeting_microphone_is_explicit_and_not_a_monitor(self):
+        sources = ('1\tmain.sink.monitor\tmodule\n'
+                   '2\tbuiltin.mic\tmodule\n')
+        with patch('meeting.subprocess.check_output', side_effect=[
+                'builtin.mic\n', sources]):
+            self.assertEqual(meeting.microphone_source(), 'builtin.mic')
+        with patch('meeting.subprocess.check_output', return_value=sources):
+            with self.assertRaises(RuntimeError):
+                meeting.microphone_source('main.sink.monitor')
+
+    def test_capture_routes_identifies_actual_source_by_recorder_pid(self):
+        sources = json.dumps([{'index': 3, 'name': 'speaker.monitor'},
+                              {'index': 6, 'name': 'builtin.mic'}])
+        outputs = json.dumps([
+            {'index': 8, 'source': 6,
+             'properties': {'application.process.id': '123'}},
+            {'index': 9, 'source': 3,
+             'properties': {'application.process.id': '456'}}])
+        with patch('meeting.subprocess.check_output', side_effect=[sources, outputs]):
+            self.assertEqual(meeting.capture_routes((123, 456)),
+                             {123: (8, 'builtin.mic'), 456: (9, 'speaker.monitor')})
+
+    def test_azure_rate_limit_preserves_server_retry_delay(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = pathlib.Path(temporary) / 'short.wav'
+            with wave.open(str(path), 'wb') as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(meeting.RATE)
+                audio.writeframes(signal(.1, 100))
+            body = io.BytesIO(json.dumps({'error': {
+                'message': 'Please retry after 29 seconds.'}}).encode())
+            error = urllib.error.HTTPError('https://example.test', 429,
+                                           'Too Many Requests', {}, body)
+            dictation = app.Dictation.__new__(app.Dictation)
+            with patch('app.urllib.request.urlopen', side_effect=error):
+                with self.assertRaises(app.AzureRateLimitError) as caught:
+                    dictation._transcribe_audio_path('test-key', path)
+            self.assertEqual(caught.exception.retry_after, 29.0)
+
     def test_silent_and_spoken_sources_are_separated(self):
         pcm = signal(1, 0) + signal(1, 500) + signal(1, 0)
         turns = meeting.speech_turns(pcm, 65, offset=2)
@@ -85,6 +128,25 @@ class MeetingTests(unittest.TestCase):
         self.assertEqual(sum(len(part[2]) for part in turns), len(pcm))
         self.assertEqual(turns[0][1], turns[1][0])
         self.assertEqual(turns[1][1], turns[2][0])
+
+    def test_exact_duplicate_audio_is_distinguished_from_acoustic_bleed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            noise = random.Random(7)
+            shared = b''.join(noise.randint(-5000, 5000).to_bytes(
+                2, 'little', signed=True) for _ in range(meeting.RATE * 6))
+            speaker = signal(1, 100) + shared
+            mic = signal(.04, 0) + signal(1, 250) + shared
+            meeting.write_wav(root / 'mic.wav', mic)
+            meeting.write_wav(root / 'speaker.wav', speaker)
+            ranges = meeting.digital_duplicate_ranges(root / 'mic.wav',
+                                                       root / 'speaker.wav')
+            self.assertEqual(len(ranges), 1)
+            self.assertGreaterEqual(ranges[0][0], 1)
+            self.assertGreater(ranges[0][1] - ranges[0][0], 5)
+            meeting.write_wav(root / 'mic.wav', signal(7, 300))
+            self.assertEqual(meeting.digital_duplicate_ranges(
+                root / 'mic.wav', root / 'speaker.wav'), [])
 
     def test_recovery_lists_partial_text_and_missing_audio_without_api_calls(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -139,6 +201,7 @@ class MeetingTests(unittest.TestCase):
             class Process:
                 returncode = 0
                 def __init__(self, index):
+                    self.pid = 100 + index
                     self.stdout = Stream(index)
 
                 async def wait(self):
@@ -148,8 +211,10 @@ class MeetingTests(unittest.TestCase):
                 commands.append(args)
                 return Process(len(commands))
 
-            session = SimpleNamespace(speaker_monitor='main.sink.monitor', path=root,
+            session = SimpleNamespace(speaker_monitor='main.sink.monitor',
+                                      microphone_source='builtin.mic', path=root,
                                       meeting_turn_count=0,
+                                      meeting_pacer=meeting.RequestPacer(0),
                                       event=lambda *_args, **_kwargs: None,
                                       save_meeting_progress=lambda *_args: None)
             session.audio = wave.open(str(root / 'mic.wav'), 'wb')
@@ -178,6 +243,7 @@ class MeetingTests(unittest.TestCase):
             self.assertEqual(len(calls), 2)
             self.assertEqual(seconds, .2)
             self.assertTrue(any('--device=main.sink.monitor' in args for args in commands))
+            self.assertTrue(any('--device=builtin.mic' in args for args in commands))
             with wave.open(str(root / 'speaker.wav')) as audio:
                 self.assertEqual(audio.getnframes(), meeting.RATE)
             checkpoints = list((root / 'segments').glob('checkpoint-*.wav'))
@@ -201,6 +267,7 @@ class MeetingTests(unittest.TestCase):
             class Process:
                 returncode = 0
                 def __init__(self):
+                    self.pid = id(self)
                     self.stdout = Stream()
 
                 async def wait(self):
@@ -212,6 +279,8 @@ class MeetingTests(unittest.TestCase):
             with patch.object(app, 'HISTORY', root):
                 session = app.Session('buffer', meeting_mode=True)
             session.speaker_monitor = 'test.monitor'
+            session.microphone_source = 'test.mic'
+            session.meeting_pacer = meeting.RequestPacer(0)
             dictation = app.Dictation.__new__(app.Dictation)
             dictation.audio_proc = dictation.speaker_proc = None
             dictation._transcribe_audio_path = lambda _key, _path, timeout: ('saved early', .1)
