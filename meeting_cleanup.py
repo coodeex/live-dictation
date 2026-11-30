@@ -22,6 +22,8 @@ CLEAN_PROMPT = (
     'In other ranges, speaker output is "Others"; '
     'label microphone-only speech "You" and remove its echoes of speaker output. '
     'Use exactly [mm:ss] Label: as the first text on each paragraph, never a time range. '
+    'Follow the timestamps in chronological order; each ASR turn may extend beyond its '
+    'start time, so do not repeat overlapping wording from a neighboring turn. '
     'When attribution is uncertain, use "Unattributed". A marker saying audio could not '
     'be transcribed is a real gap: retain a short [inaudible] marker only if neither draft '
     'covers it. Output only the finished transcript, with no heading or explanation.'
@@ -65,7 +67,8 @@ def windows(turns, duplicate_ranges, seconds=WINDOW_SECONDS):
         cursor = left
         while cursor < right:
             end = min(cursor + seconds, right)
-            selected = [turn for turn in turns if cursor <= turn[0] < end]
+            selected = [turn for turn in turns
+                        if cursor <= (turn[0] + turn[1]) / 2 < end]
             if selected:
                 duplicate = any(a <= cursor and end <= b for a, b in duplicate_ranges)
                 result.append((cursor, end, duplicate, selected))
@@ -80,12 +83,10 @@ def window_input(start, end, duplicate, turns):
              'Microphone and speaker output are distinct sources, but mic echo is possible.')
     lines = [f'Window {clock(start)}–{clock(end)}. {label}',
              'Keep all spoken content once. Preserve the language in each turn.']
-    for source, name in ((('Others', 'ASR draft A'), ('You', 'ASR draft B')) if duplicate
-                         else (('Others', 'Speaker output'), ('You', 'Microphone'))):
-        lines.append(f'\n{name}:')
-        for begin, finish, turn_source, text in turns:
-            if turn_source == source:
-                lines.append(f'[{clock(begin)}–{clock(finish)}] {text}')
+    for begin, finish, source, text in turns:
+        name = ('ASR draft A' if source == 'Others' else 'ASR draft B') if duplicate else (
+            'Speaker output' if source == 'Others' else 'Microphone')
+        lines.append(f'[{clock(begin)}–{clock(finish)}] {name}: {text}')
     return '\n'.join(lines)
 
 

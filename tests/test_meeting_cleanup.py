@@ -14,6 +14,14 @@ import meeting_cleanup
 
 
 class MeetingCleanupTests(unittest.TestCase):
+    def test_boundary_turn_goes_to_window_containing_its_midpoint(self):
+        turns = [(70, 100, 'Others', 'late speech'),
+                 (10, 20, 'You', 'early speech')]
+        parts = meeting_cleanup.windows(turns, [(77, 180)])
+        self.assertEqual([item[3][0][3] for item in parts],
+                         ['early speech', 'late speech'])
+        self.assertTrue(parts[1][2])
+
     def test_clean_result_is_cached_and_raw_transcript_is_untouched(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
