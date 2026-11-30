@@ -65,6 +65,15 @@ class AudioCleanupTests(unittest.TestCase):
             self.assertTrue(unrelated.exists())
             self.assertTrue((root / 'finished' / 'linked.wav').is_symlink())
 
+    def test_interrupted_checkpoint_temp_files_expire(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary) / 'history'
+            old = app.AUDIO_RETENTION_SECONDS + 1
+            temporary_audio = self.make_file(
+                root / 'meeting' / 'segments' / 'checkpoint-you-00001.wav.tmp', old)
+            self.assertEqual(app.prune_old_audio(root, now=self.NOW), (1, 5, 0))
+            self.assertFalse(temporary_audio.exists())
+
     def test_cleanup_starts_on_worker_only_after_recording_finishes(self):
         dictation = app.Dictation.__new__(app.Dictation)
         dictation.stop_event = object()

@@ -215,7 +215,8 @@ def prune_old_audio(history_root, now=None, protected_session=None):
                 continue
             try:
                 for path in folder.iterdir():
-                    if path.suffix.lower() not in AUDIO_SUFFIXES:
+                    if (path.suffix.lower() not in AUDIO_SUFFIXES and
+                            not path.name.endswith('.wav.tmp')):
                         continue
                     try:
                         info = path.lstat()
@@ -456,6 +457,9 @@ class Session:
         self.started = dt.datetime.now().astimezone().isoformat()
         self.mode = mode
         self.meeting_mode = meeting_mode
+        self.meeting_results = {}
+        self.meeting_lock = threading.Lock()
+        self.meeting_turn_count = 0
         self.enter_mode = 'off'
         self.enter_mode_revision = 0
         self.events = (self.path / 'events.jsonl').open('a', buffering=1)
@@ -479,13 +483,17 @@ class Session:
         self.write_metadata()
 
     def write_metadata(self):
-        atomic_text(self.path / 'metadata.json', json.dumps({
+        content = json.dumps({
             'started': self.started, 'ended': getattr(self, 'ended', None),
             'model': DEPLOYMENT, 'endpoint': AZURE_ENDPOINT, 'status': self.status,
             'initial_mode': self.mode, 'meeting_mode': self.meeting_mode,
             'format_requested': self.format_requested,
             'grammar_requested': self.grammar_requested},
-                    indent=2) + '\n')
+                    indent=2) + '\n'
+        if self.meeting_mode:
+            meeting.durable_text(self.path / 'metadata.json', content)
+        else:
+            atomic_text(self.path / 'metadata.json', content)
 
     def event(self, kind, **fields):
         with self.events_lock:
@@ -520,7 +528,16 @@ class Session:
         return self.final_text
 
     def save_transcript(self):
-        atomic_text(self.path / 'transcript.txt', self.transcript() + '\n')
+        if self.meeting_mode:
+            meeting.durable_text(self.path / 'transcript.txt', self.transcript() + '\n')
+        else:
+            atomic_text(self.path / 'transcript.txt', self.transcript() + '\n')
+
+    def save_meeting_progress(self, number, start, label, text):
+        with self.meeting_lock:
+            self.meeting_results[number] = (start, label, text)
+            partial = meeting.render_transcript(list(self.meeting_results.values()))
+            meeting.durable_text(self.path / 'transcript.partial.txt', partial + '\n')
 
     def close_audio(self):
         if not self.audio_closed:
@@ -533,8 +550,16 @@ class Session:
         self.status = status
         self.ended = dt.datetime.now().astimezone().isoformat()
         self.close_audio()
+        if self.meeting_mode and status == 'failed' and not self.final_text:
+            partial = self.path / 'transcript.partial.txt'
+            if partial.is_file():
+                self.final_text = (partial.read_text(encoding='utf-8').rstrip() +
+                                   '\n[Meeting stopped unexpectedly; audio saved]')
         self.save_transcript()
         self.write_metadata()
+        if self.meeting_mode and status in ('complete', 'cancelled'):
+            threading.Thread(target=meeting.remove_checkpoints,
+                             args=(self.path,), daemon=True).start()
         with self.events_lock:
             self.events.close()
 
@@ -601,6 +626,9 @@ class Dictation:
         self._install_css()
         self._build_ui()
         self._socket_setup()
+        previous_sessions = [path for path in HISTORY.iterdir() if path.is_dir()]
+        threading.Thread(target=meeting.recover_interrupted_meetings,
+                         args=(previous_sessions,), daemon=True).start()
 
     def _install_css(self):
         provider = Gtk.CssProvider()
@@ -1977,11 +2005,14 @@ class Dictation:
         plan = None
         format_seconds = None
         segments = []
+        meeting_pool = None
         join_uncertain = False
         try:
             try:
                 if session.meeting_mode:
-                    meeting_pcm = asyncio.run(self._capture_meeting(session, stop))
+                    meeting_pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+                    meeting_jobs = asyncio.run(self._capture_meeting(
+                        key, session, stop, cancel, meeting_pool))
                 else:
                     pcm = asyncio.run(self._capture(key, session, stop, segments))
             finally:
@@ -1994,7 +2025,7 @@ class Dictation:
                 transcription_started = time.monotonic()
                 if session.meeting_mode:
                     transcript, azure_seconds = self._transcribe_meeting(
-                        key, session, meeting_pcm)
+                        session, meeting_jobs)
                     join_uncertain = getattr(session, 'meeting_incomplete', False)
                 elif segments:
                     duration = len(pcm) / PCM_BYTES_PER_SECOND
@@ -2078,6 +2109,9 @@ class Dictation:
                 error_message = str(error)
                 session.event('error', message=error_message)
         finally:
+            if meeting_pool is not None:
+                meeting_pool.shutdown(wait=not cancel.is_set(),
+                                      cancel_futures=cancel.is_set())
             if transcription_started is not None and transcription_seconds is None:
                 transcription_seconds = time.monotonic() - transcription_started
             recording_seconds = (self.record_seconds if stop.is_set() else
@@ -2244,12 +2278,50 @@ class Dictation:
             self.audio_loop = None
         return bytes(pcm)
 
-    async def _capture_meeting(self, session, stop):
-        """Read both PulseAudio sources concurrently; retain each original WAV."""
+    async def _capture_meeting(self, key, session, stop, cancel, transcription_pool):
+        """Save both sources and begin one transcription per finished speech turn."""
         self.audio_loop = asyncio.get_running_loop()
         processes = []
         started = time.monotonic()
         offsets = []
+        jobs = []
+        checkpoint_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        checkpoints = []
+        folder = session.path / 'segments'
+        folder.mkdir(mode=0o700, exist_ok=True)
+
+        def transcribe_turn(number, start, end, label, path):
+            try:
+                text, elapsed = self._transcribe_audio_path(key, path, timeout=90)
+            except Exception:
+                try:
+                    text, elapsed = self._transcribe_audio_path(key, path, timeout=90)
+                except Exception as error:
+                    session.event('meeting_turn_error', number=number, source=label,
+                                  start=start, end=end, message=str(error))
+                    text, elapsed = '[audio could not be transcribed]', 0.0
+            meeting.durable_text(path.with_suffix('.txt'), text + '\n')
+            session.save_meeting_progress(number, start, label, text)
+            session.event('meeting_turn_saved', number=number, source=label,
+                          start=start, end=end, characters=len(text))
+            GLib.idle_add(self._meeting_saved_ui, session)
+            return start, label, text, elapsed
+
+        async def queue_turn(label, turn):
+            start, end, audio = turn
+            session.meeting_turn_count += 1
+            number = session.meeting_turn_count
+            stem = f'turn-{number:05d}-{label.lower()}-{start:08.1f}'
+            path = folder / (stem + '.wav')
+            await asyncio.to_thread(meeting.durable_wav, path, audio)
+            manifest = {'number': number, 'start': start, 'end': end,
+                        'label': label, 'audio': path.name}
+            await asyncio.to_thread(meeting.durable_text, path.with_suffix('.json'),
+                                    json.dumps(manifest) + '\n')
+            session.event('meeting_turn_submitted', **manifest)
+            jobs.append(transcription_pool.submit(
+                transcribe_turn, number, start, end, label, path))
+
         try:
             for device, attribute in ((None, 'audio_proc'),
                                       (session.speaker_monitor, 'speaker_proc')):
@@ -2265,29 +2337,57 @@ class Dictation:
                 processes.append(proc)
             session.meeting_offsets = offsets
 
-            async def read_source(proc, audio, microphone):
-                pcm = bytearray()
-                while not stop.is_set():
-                    try:
-                        chunk = await asyncio.wait_for(proc.stdout.read(4800), .5)
-                    except asyncio.TimeoutError:
-                        continue
-                    if not chunk:
-                        if stop.is_set():
-                            break
-                        raise RuntimeError(('Microphone' if microphone else 'Speaker') +
-                                           ' capture stopped')
-                    audio.writeframesraw(chunk)
-                    pcm.extend(chunk)
-                    if microphone:
-                        rms = audioop.rms(chunk[:len(chunk) & ~1], 2)
-                        level = min(1.0, max(0.0, (rms - 75) / 550))
-                        GLib.idle_add(self._set_wave_level, session, level, rms)
-                return bytes(pcm)
+            async def read_source(proc, audio, label, threshold, offset):
+                collector = meeting.SpeechCollector(threshold, offset)
+                checkpoint_pcm = bytearray()
+                checkpoint_number = 0
+                checkpoint_size = meeting.CHECKPOINT_SECONDS * meeting.BYTES_PER_SECOND
 
-            return await asyncio.gather(
-                read_source(self.audio_proc, session.audio, True),
-                read_source(self.speaker_proc, session.speaker_audio, False))
+                def save_checkpoint(data):
+                    nonlocal checkpoint_number
+                    checkpoint_number += 1
+                    path = folder / f'checkpoint-{label.lower()}-{checkpoint_number:05d}.wav'
+                    checkpoints.append(checkpoint_pool.submit(meeting.durable_wav, path, data))
+                    for future in checkpoints:
+                        if future.done():
+                            future.result()
+
+                try:
+                    while not stop.is_set():
+                        try:
+                            chunk = await asyncio.wait_for(proc.stdout.read(4800), .5)
+                        except asyncio.TimeoutError:
+                            continue
+                        if not chunk:
+                            if stop.is_set():
+                                break
+                            raise RuntimeError(label + ' capture stopped')
+                        audio.writeframesraw(chunk)
+                        checkpoint_pcm.extend(chunk)
+                        while len(checkpoint_pcm) >= checkpoint_size:
+                            data = bytes(checkpoint_pcm[:checkpoint_size])
+                            del checkpoint_pcm[:checkpoint_size]
+                            save_checkpoint(data)
+                        for turn in collector.feed(chunk):
+                            await queue_turn(label, turn)
+                        if label == 'You':
+                            rms = audioop.rms(chunk[:len(chunk) & ~1], 2)
+                            level = min(1.0, max(0.0, (rms - 75) / 550))
+                            GLib.idle_add(self._set_wave_level, session, level, rms)
+                    if not cancel.is_set():
+                        for turn in collector.finish():
+                            await queue_turn(label, turn)
+                finally:
+                    if checkpoint_pcm:
+                        save_checkpoint(bytes(checkpoint_pcm))
+
+            await asyncio.gather(
+                read_source(self.audio_proc, session.audio, 'You', 65, offsets[0]),
+                read_source(self.speaker_proc, session.speaker_audio, 'Others', 45,
+                            offsets[1]))
+            for future in checkpoints:
+                future.result()
+            return jobs
         finally:
             self._terminate_microphone()
             for proc in processes:
@@ -2297,41 +2397,20 @@ class Dictation:
                     proc.kill()
                     await proc.wait()
             self.audio_proc = self.speaker_proc = self.audio_loop = None
+            checkpoint_pool.shutdown(wait=True)
 
-    def _transcribe_meeting(self, key, session, tracks):
-        turns = []
-        for index, (label, pcm, threshold) in enumerate(
-                (('You', tracks[0], 65), ('Others', tracks[1], 45))):
-            for start, end, audio in meeting.speech_turns(
-                    pcm, threshold, session.meeting_offsets[index]):
-                turns.append((start, end, label, audio))
-        if not turns:
+    def _meeting_saved_ui(self, session):
+        if self.session is session and self.stop_event is not None and not self.stop_event.is_set():
+            with session.meeting_lock:
+                saved = len(session.meeting_results)
+            self.live.set_text(f'✓ {saved} saved')
+            self.live.get_style_context().add_class('ld-segment-saved')
+        return False
+
+    def _transcribe_meeting(self, session, jobs):
+        if not jobs:
             raise RuntimeError('No speech found in either meeting audio source')
-        session.event('meeting_turns', count=len(turns))
-        folder = session.path / 'segments'
-        folder.mkdir(mode=0o700, exist_ok=True)
-
-        def transcribe(index, turn):
-            start, end, label, audio = turn
-            stem = f'{index + 1:04d}-{label.lower()}-{start:08.1f}'
-            path = folder / (stem + '.wav')
-            meeting.write_wav(path, audio)
-            try:
-                text, elapsed = self._transcribe_audio_path(key, path, timeout=90)
-            except Exception:
-                try:
-                    text, elapsed = self._transcribe_audio_path(key, path, timeout=90)
-                except Exception as error:
-                    session.event('meeting_turn_error', number=index + 1,
-                                  source=label, start=start, end=end, message=str(error))
-                    text, elapsed = '[audio could not be transcribed]', 0.0
-            atomic_text(folder / (stem + '.txt'), text + '\n')
-            session.event('meeting_turn_saved', number=index + 1, source=label,
-                          start=start, end=end, characters=len(text))
-            return start, label, text, elapsed
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-            results = list(pool.map(transcribe, range(len(turns)), turns))
+        results = [future.result() for future in jobs]
         session.meeting_incomplete = any(
             text == '[audio could not be transcribed]' for
             _start, _label, text, _elapsed in results)

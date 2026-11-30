@@ -62,6 +62,8 @@ Runtime data lives in `~/.local/share/live-dictation/`, outside the Git clone:
 | `timings.jsonl` | Append-only recording, transcription, optional Format or Grammar, Azure request, delivery, paste, AT-SPI, and typing fallback durations, plus delivery method and result |
 | `history/<timestamp-id>/audio.wav` | Recorded microphone audio, retained for three days |
 | `history/<timestamp-id>/speaker.wav` | Meeting mode's separate computer-output audio, retained for three days |
+| `history/<timestamp-id>/transcript.partial.txt` | Meeting turns saved during recording |
+| `history/<timestamp-id>/*.recovered.wav` | Playable tracks rebuilt from checkpoints after an interrupted meeting |
 | `history/<timestamp-id>/transcript.txt` | Exact finalized transcript |
 | `history/<timestamp-id>/segments/*.wav` and `*.txt` | Segment audio (three days) and recognized text (retained) |
 | `history/<timestamp-id>/segments-unjoined.txt` | Conservative recovery text when a join needs review |
@@ -80,6 +82,10 @@ The Meeting toggle changes the recording path, leaving ordinary Caret and Buffer
 
 At the start, the app resolves the PulseAudio/PipeWire monitor for the default output sink. It runs two `parec` streams concurrently at 24 kHz mono: the default microphone in `audio.wav` and the output monitor in `speaker.wav`. Both are local history files and follow the same three-day audio retention rule. Text and timing metadata remain in History.
 
-When recording stops, each track is divided at quiet gaps into short speech turns. The turns are transcribed independently with the configured Azure transcription deployment, then sorted by their approximate start times. The transcript uses `You` for microphone audio and `Others` for computer output, with `[mm:ss]` markers. Individual turn WAV and text files are kept in the session's `segments` folder. A failed turn is retried once; if it still fails, the transcript marks it for review and the original audio remains in History.
+During recording, each track is divided at quiet gaps into short speech turns. Each completed turn is saved as a valid WAV before it is sent once to the configured Azure transcription deployment. Its returned text is synced to disk immediately in `segments/` and incorporated into `transcript.partial.txt`. The final unfinished turn is sent when recording stops. The combined transcript sorts turns by approximate start time, using `You` for microphone audio and `Others` for computer output, with `[mm:ss]` markers. A failed request is retried once; if it still fails, the transcript marks the turn for review and its audio remains in History.
+
+In parallel, each source is saved as separate, complete 10-second WAV checkpoints in `segments/`. The files are synced to disk and cover the unfinished tail that has not become a speech turn yet. A clean stop closes the full `audio.wav` and `speaker.wav` files, then removes the duplicate checkpoints in the background. After an interrupted meeting, startup reconstructs playable `audio.recovered.wav` and `speaker.recovered.wav` from the checkpoints and lists the saved partial transcript in History with an interruption note. It makes **no Azure request during recovery**, so a request that was in flight when the computer stopped is not billed again automatically. The last incomplete checkpoint interval may still be missing after a sudden power loss.
+
+Moving each completed turn's request earlier does not add an overlapping upload during a normal meeting. An intentionally cancelled meeting may already have used Azure for turns completed before cancellation.
 
 `Others` denotes an audio source, not an identified individual. Multiple remote participants, simultaneous speech, microphone echo from speakers, and output-device changes during a meeting can limit the accuracy of the order or source labels. The active output device is selected at recording start.

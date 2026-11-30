@@ -1,6 +1,7 @@
 """Meeting capture helpers and source-separated transcription without network/audio devices."""
 import os
 import asyncio
+import json
 import pathlib
 import sys
 import tempfile
@@ -61,30 +62,63 @@ class MeetingTests(unittest.TestCase):
         self.assertGreater(turns[0][1], 3.9)
         self.assertEqual(meeting.speech_turns(signal(3, 0), 45), [])
 
-    def test_transcribe_preserves_labels_and_chronology(self):
+    def test_incremental_turns_match_finished_audio_without_overlap(self):
+        pcm = (signal(.9, 0) + signal(.8, 500) + signal(1, 0) +
+               signal(.6, 500) + signal(.8, 0))
+        collector = meeting.SpeechCollector(65, offset=2)
+        turns = []
+        for position in range(0, len(pcm), 1200):
+            turns.extend(collector.feed(pcm[position:position + 1200]))
+        turns.extend(collector.finish())
+        expected = meeting.speech_turns(pcm, 65, offset=2)
+        self.assertEqual(turns, expected)
+        self.assertLessEqual(sum(len(part[2]) for part in turns), len(pcm))
+
+    def test_long_continuous_speech_is_sent_once_without_overlap(self):
+        pcm = signal(65, 500)
+        collector = meeting.SpeechCollector(65)
+        turns = []
+        for position in range(0, len(pcm), meeting.FRAME_BYTES):
+            turns.extend(collector.feed(pcm[position:position + meeting.FRAME_BYTES]))
+        turns.extend(collector.finish())
+        self.assertEqual(len(turns), 3)
+        self.assertEqual(sum(len(part[2]) for part in turns), len(pcm))
+        self.assertEqual(turns[0][1], turns[1][0])
+        self.assertEqual(turns[1][1], turns[2][0])
+
+    def test_recovery_lists_partial_text_and_missing_audio_without_api_calls(self):
         with tempfile.TemporaryDirectory() as temporary:
-            events = []
-            session = SimpleNamespace(path=pathlib.Path(temporary),
-                                      meeting_offsets=[0, 0],
-                                      event=lambda *args, **kwargs: events.append((args, kwargs)))
-            dictation = app.Dictation.__new__(app.Dictation)
-            def transcribe(_key, path, timeout):
-                return ('mic words' if '-you-' in path.name else 'remote words', .1)
-            dictation._transcribe_audio_path = transcribe
-            mic = signal(2, 0) + signal(1, 500) + signal(2, 0)
-            speaker = signal(1, 0) + signal(.8, 500) + signal(3.2, 0)
-            result, seconds = dictation._transcribe_meeting('fake', session,
-                                                              (mic, speaker))
-            self.assertIn('Others: remote words', result.splitlines()[0])
-            self.assertIn('You: mic words', result.splitlines()[1])
-            self.assertEqual(seconds, .2)
-            self.assertEqual(len(list((session.path / 'segments').glob('*.wav'))), 2)
-            self.assertEqual(len(list((session.path / 'segments').glob('*.txt'))), 2)
+            root = pathlib.Path(temporary)
+            folder = root / 'segments'
+            folder.mkdir()
+            (root / 'metadata.json').write_text(json.dumps({
+                'meeting_mode': True, 'status': 'recording', 'started': '2026-11-30T10:00:00+02:00'}))
+            for number, label, start in ((1, 'Others', 1.0), (2, 'You', 2.0)):
+                stem = folder / f'turn-{number:05d}-{label.lower()}-{start:08.1f}'
+                meeting.durable_wav(stem.with_suffix('.wav'), signal(.5, 500))
+                meeting.durable_text(stem.with_suffix('.json'), json.dumps({
+                    'number': number, 'label': label, 'start': start, 'end': start + .5}))
+                if number == 1:
+                    meeting.durable_text(stem.with_suffix('.txt'), 'remote words\n')
+            meeting.durable_wav(folder / 'checkpoint-you-00001.wav', signal(1, 500))
+            self.assertEqual(meeting.recover_interrupted_meetings([root]), 1)
+            transcript = (root / 'transcript.txt').read_text()
+            self.assertIn('Others: remote words', transcript)
+            self.assertIn('You: [audio saved; transcription incomplete]', transcript)
+            self.assertIn('Meeting interrupted', transcript)
+            self.assertEqual(json.loads((root / 'metadata.json').read_text())['status'],
+                             'interrupted')
+            with wave.open(str(root / 'audio.recovered.wav')) as audio:
+                self.assertEqual(audio.getnframes(), meeting.RATE)
+            self.assertEqual(json.loads((root / 'metadata.json').read_text())[
+                'recovered_audio'], ['audio.recovered.wav'])
+            self.assertEqual(meeting.recover_interrupted_meetings([root]), 0)
 
     def test_dual_capture_keeps_independent_audio(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
             stop = threading.Event()
+            cancel = threading.Event()
             seen = []
             commands = []
             class Stream:
@@ -99,7 +133,7 @@ class MeetingTests(unittest.TestCase):
                         seen.append(self.index)
                         if len(seen) == 2:
                             stop.set()
-                        return signal(.1, 100 + self.index)
+                        return signal(1, 100 + self.index)
                     return b''
 
             class Process:
@@ -114,7 +148,10 @@ class MeetingTests(unittest.TestCase):
                 commands.append(args)
                 return Process(len(commands))
 
-            session = SimpleNamespace(speaker_monitor='main.sink.monitor')
+            session = SimpleNamespace(speaker_monitor='main.sink.monitor', path=root,
+                                      meeting_turn_count=0,
+                                      event=lambda *_args, **_kwargs: None,
+                                      save_meeting_progress=lambda *_args: None)
             session.audio = wave.open(str(root / 'mic.wav'), 'wb')
             session.speaker_audio = wave.open(str(root / 'speaker.wav'), 'wb')
             for audio in (session.audio, session.speaker_audio):
@@ -123,16 +160,82 @@ class MeetingTests(unittest.TestCase):
                 audio.setframerate(meeting.RATE)
             dictation = app.Dictation.__new__(app.Dictation)
             dictation.audio_proc = dictation.speaker_proc = None
+            calls = []
+            def transcribe(_key, path, timeout):
+                calls.append(path)
+                return ('mic words' if '-you-' in path.name else 'remote words', .1)
+            dictation._transcribe_audio_path = transcribe
             with patch('app.asyncio.create_subprocess_exec', side_effect=start), \
-                 patch('app.GLib.idle_add'):
-                mic, speaker = asyncio.run(dictation._capture_meeting(session, stop))
+                 patch('app.GLib.idle_add'), \
+                 app.concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                jobs = asyncio.run(dictation._capture_meeting(
+                    'fake', session, stop, cancel, pool))
+                transcript, seconds = dictation._transcribe_meeting(session, jobs)
             session.audio.close()
             session.speaker_audio.close()
-            self.assertNotEqual(mic, speaker)
-            self.assertEqual(len(mic), len(speaker))
+            self.assertIn('You: mic words', transcript)
+            self.assertIn('Others: remote words', transcript)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(seconds, .2)
             self.assertTrue(any('--device=main.sink.monitor' in args for args in commands))
             with wave.open(str(root / 'speaker.wav')) as audio:
-                self.assertEqual(audio.getnframes(), meeting.RATE // 10)
+                self.assertEqual(audio.getnframes(), meeting.RATE)
+            checkpoints = list((root / 'segments').glob('checkpoint-*.wav'))
+            self.assertEqual(len(checkpoints), 2)
+            with wave.open(str(checkpoints[0])) as audio:
+                self.assertEqual(audio.getnframes(), meeting.RATE)
+
+    def test_partial_transcript_is_saved_before_stop(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            stop = threading.Event()
+            cancel = threading.Event()
+            class Stream:
+                def __init__(self):
+                    self.chunks = [signal(1, 500), signal(1, 0)]
+
+                async def read(self, _size):
+                    await asyncio.sleep(.01)
+                    return self.chunks.pop(0) if self.chunks else signal(.1, 0)
+
+            class Process:
+                returncode = 0
+                def __init__(self):
+                    self.stdout = Stream()
+
+                async def wait(self):
+                    return 0
+
+            async def start(*_args, **_kwargs):
+                return Process()
+
+            with patch.object(app, 'HISTORY', root):
+                session = app.Session('buffer', meeting_mode=True)
+            session.speaker_monitor = 'test.monitor'
+            dictation = app.Dictation.__new__(app.Dictation)
+            dictation.audio_proc = dictation.speaker_proc = None
+            dictation._transcribe_audio_path = lambda _key, _path, timeout: ('saved early', .1)
+
+            async def scenario(pool):
+                task = asyncio.create_task(dictation._capture_meeting(
+                    'fake', session, stop, cancel, pool))
+                for _ in range(100):
+                    await asyncio.sleep(.01)
+                    if (session.path / 'transcript.partial.txt').is_file():
+                        break
+                self.assertFalse(stop.is_set())
+                self.assertIn('saved early', (session.path / 'transcript.partial.txt').read_text())
+                stop.set()
+                return await task
+
+            with patch('app.asyncio.create_subprocess_exec', side_effect=start), \
+                 patch('app.GLib.idle_add'), \
+                 app.concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                jobs = asyncio.run(scenario(pool))
+                transcript, _seconds = dictation._transcribe_meeting(session, jobs)
+            self.assertEqual(transcript.count('saved early'), 2)
+            session.set_transcript(transcript)
+            session.finish('complete')
 
 
 if __name__ == '__main__':
