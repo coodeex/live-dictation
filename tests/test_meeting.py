@@ -129,6 +129,40 @@ class MeetingTests(unittest.TestCase):
         self.assertEqual(turns[0][1], turns[1][0])
         self.assertEqual(turns[1][1], turns[2][0])
 
+    def test_meeting_collector_groups_short_pauses_into_minute_sections(self):
+        pcm = (signal(3, 500) + signal(1, 0)) * 17
+        collector = meeting.SpeechCollector(
+            65, min_seconds=meeting.MEETING_MIN_CHUNK_SECONDS,
+            max_seconds=meeting.MEETING_MAX_CHUNK_SECONDS,
+            idle_flush_seconds=meeting.MEETING_IDLE_FLUSH_SECONDS)
+        turns = []
+        for position in range(0, len(pcm), meeting.FRAME_BYTES * 10):
+            turns.extend(collector.feed(pcm[position:position + meeting.FRAME_BYTES * 10]))
+        turns.extend(collector.finish())
+        self.assertEqual(len(turns), 2)
+        self.assertGreaterEqual(turns[0][1] - turns[0][0], 60)
+        self.assertLessEqual(turns[0][1] - turns[0][0], 90)
+        self.assertLessEqual(turns[0][1], turns[1][0])
+
+    def test_meeting_collector_caps_continuous_speech_and_flushes_long_quiet(self):
+        settings = {'min_seconds': meeting.MEETING_MIN_CHUNK_SECONDS,
+                    'max_seconds': meeting.MEETING_MAX_CHUNK_SECONDS,
+                    'idle_flush_seconds': meeting.MEETING_IDLE_FLUSH_SECONDS}
+        collector = meeting.SpeechCollector(65, **settings)
+        audio = signal(105, 500)
+        turns = []
+        for position in range(0, len(audio), meeting.FRAME_BYTES * 10):
+            turns.extend(collector.feed(audio[position:position + meeting.FRAME_BYTES * 10]))
+        turns.extend(collector.finish())
+        self.assertEqual(len(turns), 2)
+        self.assertLessEqual(turns[0][1] - turns[0][0], 91)
+        self.assertEqual(sum(len(part[2]) for part in turns), len(audio))
+
+        collector = meeting.SpeechCollector(65, **settings)
+        turns = collector.feed(signal(5, 500) + signal(16, 0))
+        self.assertEqual(len(turns), 1)
+        self.assertLess(turns[0][1] - turns[0][0], 6)
+
     def test_exact_duplicate_audio_is_distinguished_from_acoustic_bleed(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
@@ -258,7 +292,7 @@ class MeetingTests(unittest.TestCase):
             cancel = threading.Event()
             class Stream:
                 def __init__(self):
-                    self.chunks = [signal(1, 500), signal(1, 0)]
+                    self.chunks = [signal(61, 500) + signal(1, 0)]
 
                 async def read(self, _size):
                     await asyncio.sleep(.01)

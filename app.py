@@ -2337,7 +2337,7 @@ class Dictation:
             for attempt in range(4):
                 session.meeting_pacer.wait()
                 try:
-                    text, elapsed = self._transcribe_audio_path(key, path, timeout=90)
+                    text, elapsed = self._transcribe_audio_path(key, path, timeout=180)
                     break
                 except AzureRateLimitError as error:
                     if attempt < 3:
@@ -2417,7 +2417,11 @@ class Dictation:
             guard = asyncio.create_task(guard_routes())
 
             async def read_source(proc, audio, label, threshold, offset):
-                collector = meeting.SpeechCollector(threshold, offset)
+                collector = meeting.SpeechCollector(
+                    threshold, offset,
+                    min_seconds=meeting.MEETING_MIN_CHUNK_SECONDS,
+                    max_seconds=meeting.MEETING_MAX_CHUNK_SECONDS,
+                    idle_flush_seconds=meeting.MEETING_IDLE_FLUSH_SECONDS)
                 checkpoint_pcm = bytearray()
                 checkpoint_number = 0
                 checkpoint_size = meeting.CHECKPOINT_SECONDS * meeting.BYTES_PER_SECOND
@@ -2487,9 +2491,7 @@ class Dictation:
 
     def _meeting_saved_ui(self, session):
         if self.session is session and self.stop_event is not None and not self.stop_event.is_set():
-            with session.meeting_lock:
-                saved = len(session.meeting_results)
-            self.live.set_text(f'✓ {saved} saved')
+            self.live.set_text('✓ Transcript saved')
             self.live.get_style_context().add_class('ld-segment-saved')
         return False
 

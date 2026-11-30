@@ -15,6 +15,9 @@ RATE = 24000
 BYTES_PER_SECOND = RATE * 2
 FRAME_BYTES = BYTES_PER_SECOND // 10
 CHECKPOINT_SECONDS = 10
+MEETING_MIN_CHUNK_SECONDS = 60
+MEETING_MAX_CHUNK_SECONDS = 90
+MEETING_IDLE_FLUSH_SECONDS = 15
 
 
 def speaker_monitor():
@@ -154,10 +157,15 @@ def durable_text(path, contents):
 
 
 class SpeechCollector:
-    """Detect the same short speech turns incrementally without resending audio."""
-    def __init__(self, threshold, offset=0.0):
+    """Save non-overlapping speech sections, optionally waiting for larger chunks."""
+    def __init__(self, threshold, offset=0.0, min_seconds=0,
+                 max_seconds=28, idle_flush_seconds=None):
         self.threshold = threshold
         self.offset = offset
+        self.min_frames = round(min_seconds * 10)
+        self.max_frames = round(max_seconds * 10)
+        self.idle_flush_frames = (None if idle_flush_seconds is None else
+                                  round(idle_flush_seconds * 10))
         self.pending = bytearray()
         self.remainder = bytearray()
         self.base_frame = 0
@@ -179,10 +187,13 @@ class SpeechCollector:
                     self.start = max(self.base_frame, index - 3)
                 self.last_voice = index
             if self.start is not None and (
-                    index - self.start >= 280 or
-                    index - self.last_voice >= 7):
-                end = (self.next_frame if index - self.start >= 280 else
-                       min(self.next_frame, self.last_voice + 4))
+                    index - self.start >= self.max_frames or
+                    (index - self.last_voice >= 7 and
+                     index - self.start >= self.min_frames) or
+                    (self.idle_flush_frames is not None and
+                     index - self.last_voice >= self.idle_flush_frames)):
+                end = (min(self.next_frame, self.last_voice + 4)
+                       if index - self.last_voice >= 7 else self.next_frame)
                 if self.last_voice - self.start >= 2:
                     audio = bytes(self.pending[(self.start - self.base_frame) * FRAME_BYTES:
                                                (end - self.base_frame) * FRAME_BYTES])
