@@ -232,6 +232,14 @@ textview.ld-editor text selection {
 }
 .ld-ghost:hover { background-color: rgba(209,250,229,0.16); }
 .ld-ghost:active { background-color: rgba(209,250,229,0.24); }
+.ld-meeting-toggle:checked {
+    background-image: linear-gradient(180deg, @ld_accent, @ld_accent2);
+    background-color: @ld_accent2;
+    color: @ld_on_accent;
+    border: none;
+    box-shadow: none;
+    text-shadow: none;
+}
 
 .ld-history-scroll,
 .ld-history-scroll viewport {

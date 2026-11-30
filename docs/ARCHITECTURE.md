@@ -61,6 +61,7 @@ Runtime data lives in `~/.local/share/live-dictation/`, outside the Git clone:
 | `buffer-draft.txt` | Editable buffer between restarts |
 | `timings.jsonl` | Append-only recording, transcription, optional Format or Grammar, Azure request, delivery, paste, AT-SPI, and typing fallback durations, plus delivery method and result |
 | `history/<timestamp-id>/audio.wav` | Recorded microphone audio, retained for three days |
+| `history/<timestamp-id>/speaker.wav` | Meeting mode's separate computer-output audio, retained for three days |
 | `history/<timestamp-id>/transcript.txt` | Exact finalized transcript |
 | `history/<timestamp-id>/segments/*.wav` and `*.txt` | Segment audio (three days) and recognized text (retained) |
 | `history/<timestamp-id>/segments-unjoined.txt` | Conservative recovery text when a join needs review |
@@ -72,3 +73,13 @@ Runtime data lives in `~/.local/share/live-dictation/`, outside the Git clone:
 After a dictation finishes, an idle callback starts audio cleanup on a background thread. It removes WAV and MP3 files older than three days from session folders and their `segments/` subfolders, at most once per hour while the app runs. Active recording files, transcripts, segment text, metadata, events, timing logs, and session folders are retained. The app does not need a cron job. The data directory and files are created with user-only permissions. The API key is read from the process environment or a private file named in `~/.config/live-dictation/config.json`; its value is not written to history.
 
 For recordings shorter than 0:50, audio is sent to your configured Azure OpenAI resource after recording stops. For longer recordings, completed parts are sent while you continue speaking, and the last part is sent when you stop. The file endpoint accepts up to 25 MB per request. For a long full-audio fallback, the app creates a temporary compressed MP3 for upload. The finalized wording is preserved in `transcript.txt`.
+
+## Meeting mode
+
+The Meeting toggle changes the recording path, leaving ordinary Caret and Buffer dictation alone. Meeting mode selects Buffer, disables automatic Enter and AI rewriting, and never pastes into another application. It does not pause media playback.
+
+At the start, the app resolves the PulseAudio/PipeWire monitor for the default output sink. It runs two `parec` streams concurrently at 24 kHz mono: the default microphone in `audio.wav` and the output monitor in `speaker.wav`. Both are local history files and follow the same three-day audio retention rule. Text and timing metadata remain in History.
+
+When recording stops, each track is divided at quiet gaps into short speech turns. The turns are transcribed independently with the configured Azure transcription deployment, then sorted by their approximate start times. The transcript uses `You` for microphone audio and `Others` for computer output, with `[mm:ss]` markers. Individual turn WAV and text files are kept in the session's `segments` folder. A failed turn is retried once; if it still fails, the transcript marks it for review and the original audio remains in History.
+
+`Others` denotes an audio source, not an identified individual. Multiple remote participants, simultaneous speech, microphone echo from speakers, and output-device changes during a meeting can limit the accuracy of the order or source labels. The active output device is selected at recording start.

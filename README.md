@@ -6,11 +6,13 @@ Live Dictation is a small, always-on-top voice panel for GNOME on Linux. It reco
 
 ![Live Dictation popup above an editor](assets/live-dictation.png)
 
-## One shortcut. Two ways to write.
+## One shortcut. Three ways to capture.
 
 | **Caret** | **Buffer** |
 | :-- | :-- |
 | The finished transcript appears at the active text cursor when you stop recording. | The finished transcript goes into an editable panel you can review and copy. |
+
+Switch on **Meeting** when you want both sides of a call. It keeps the result in Buffer and labels turns from your microphone and computer output.
 
 Switch destinations during a recording. The translucent GTK panel stays above your windows, shows a live audio meter, and keeps transcripts and recent audio in local history.
 
@@ -27,3 +29,4 @@ The panel opens at the top right of your primary monitor. Drag it elsewhere whil
 - **Choose your edit.** Grammar fixes spelling and punctuation while keeping your wording. Format makes rambling speech clearer and more concise. Both use AI; Format leaves sending to you.
 - **Choose when to press Enter.** Keep automatic Enter on, tap once for a single unsent draft, or tap twice to turn it off until you turn it back on. **“Hold”** keeps a draft when automatic Enter is on; **“boom”** sends when it is off.
 - **Find it again.** Browse and copy past transcripts in the popup. Text and timing history stay on your machine; audio older than three days is cleared after dictation.
+- **Capture a meeting.** Switch on **Meeting** to record your microphone and the current computer output separately. The combined transcript marks turns as **You** and **Others**, stays in Buffer for review, and is saved in History.

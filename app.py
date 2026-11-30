@@ -24,6 +24,7 @@ import urllib.request
 import uuid
 import unicodedata
 import wave
+import meeting
 
 import gi
 gi.require_version('Gtk', '3.0')
@@ -359,6 +360,7 @@ def append_timing(session, recording_seconds, processing_seconds, status,
                   delivery_method=None, delivery_error=False):
     entry = {
         'session': session.path.name,
+        'meeting_mode': session.meeting_mode,
         'started': session.started,
         'status': status,
         'recording_seconds': round(recording_seconds, 3),
@@ -447,12 +449,13 @@ def history_page(page, root=HISTORY, timings_path=TIMINGS):
 
 
 class Session:
-    def __init__(self, mode):
+    def __init__(self, mode, meeting_mode=False):
         stamp = dt.datetime.now().strftime('%Y%m%d-%H%M%S')
         self.path = HISTORY / f'{stamp}-{uuid.uuid4().hex[:8]}'
         self.path.mkdir(mode=0o700, parents=True)
         self.started = dt.datetime.now().astimezone().isoformat()
         self.mode = mode
+        self.meeting_mode = meeting_mode
         self.enter_mode = 'off'
         self.enter_mode_revision = 0
         self.events = (self.path / 'events.jsonl').open('a', buffering=1)
@@ -461,6 +464,12 @@ class Session:
         self.audio.setnchannels(1)
         self.audio.setsampwidth(2)
         self.audio.setframerate(24000)
+        self.speaker_audio = None
+        if meeting_mode:
+            self.speaker_audio = wave.open(str(self.path / 'speaker.wav'), 'wb')
+            self.speaker_audio.setnchannels(1)
+            self.speaker_audio.setsampwidth(2)
+            self.speaker_audio.setframerate(24000)
         self.final_text = ''
         self.format_requested = False
         self.grammar_requested = False
@@ -473,7 +482,8 @@ class Session:
         atomic_text(self.path / 'metadata.json', json.dumps({
             'started': self.started, 'ended': getattr(self, 'ended', None),
             'model': DEPLOYMENT, 'endpoint': AZURE_ENDPOINT, 'status': self.status,
-            'initial_mode': self.mode, 'format_requested': self.format_requested,
+            'initial_mode': self.mode, 'meeting_mode': self.meeting_mode,
+            'format_requested': self.format_requested,
             'grammar_requested': self.grammar_requested},
                     indent=2) + '\n')
 
@@ -515,6 +525,8 @@ class Session:
     def close_audio(self):
         if not self.audio_closed:
             self.audio.close()
+            if self.speaker_audio is not None:
+                self.speaker_audio.close()
             self.audio_closed = True
 
     def finish(self, status):
@@ -562,6 +574,9 @@ class Dictation:
         self.audio_cleanup_running = False
         self.audio_loop = None
         self.audio_proc = None
+        self.speaker_proc = None
+        self.last_meeting = False
+        self.pre_meeting_mode = None
         self.target_accessible = None
         self.wave_level = 0.0
         self.wave_display = 0.0
@@ -827,6 +842,12 @@ class Dictation:
         self.cancel_button.connect('clicked', self._cancel_recording)
         buttons.pack_start(self.cancel_button, False, False, 0)
         buttons.pack_start(Gtk.Box(), True, True, 0)
+        self.meeting_button = Gtk.ToggleButton(label='Meeting')
+        self.meeting_button.set_tooltip_text('Record your microphone and computer audio into a labeled transcript')
+        self.meeting_button.get_style_context().add_class('ld-ghost')
+        self.meeting_button.get_style_context().add_class('ld-meeting-toggle')
+        self.meeting_button.connect('toggled', self._meeting_changed)
+        buttons.pack_start(self.meeting_button, False, False, 0)
         self.history_button = Gtk.Button(label='History')
         self.history_button.connect('clicked', self._show_history)
         self.history_button.get_style_context().add_class('ld-ghost')
@@ -1502,11 +1523,29 @@ class Dictation:
             self._move_window(*position)
             GLib.idle_add(self._move_window, *position)
 
+    def _meeting_changed(self, button):
+        if button.get_active():
+            self.pre_meeting_mode = self.mode
+            self.buffer_button.set_active(True)
+            self.status.set_text('Meeting · F4 to start')
+        else:
+            if self.pre_meeting_mode == 'cursor':
+                self.cursor_button.set_active(True)
+            self.pre_meeting_mode = None
+            self.status.set_text('Ready · F4 to start')
+        self.cursor_button.set_sensitive(not button.get_active())
+        self.enter_button.set_sensitive(not button.get_active() and self.mode == 'cursor')
+        self.format_button.set_sensitive(not button.get_active())
+        self.grammar_button.set_sensitive(not button.get_active())
+        self.music_button.set_sensitive(not button.get_active())
+
     def _copy(self, *_args):
         buffer = self.text.get_buffer()
         value = buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True)
         Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(value, -1)
         buffer.set_text('')
+        if self.meeting_button.get_active():
+            self.meeting_button.set_active(False)
         self.cursor_button.set_active(True)
         self._close_popup()
 
@@ -1809,12 +1848,14 @@ class Dictation:
         if self.stop_event is not None:
             if self.stop_event.is_set():
                 return
-            self.session.format_requested = self.format_button.get_active()
-            self.session.grammar_requested = self.grammar_button.get_active()
+            self.session.format_requested = (self.format_button.get_active() and
+                                             not self.session.meeting_mode)
+            self.session.grammar_requested = (self.grammar_button.get_active() and
+                                              not self.session.meeting_mode)
             self.session.enter_mode = self.enter_mode
             self.session.enter_mode_revision = self.enter_mode_revision
             self.session.allow_hold = self.mode == 'cursor' and self.enter_mode != 'off'
-            if self.caret_insertion == 'paste':
+            if self.caret_insertion == 'paste' and not self.session.meeting_mode:
                 self._save_clipboard_for_paste(self.session)
             self._dismiss_mic_warning()
             self.record_seconds = time.monotonic() - self.record_started
@@ -1837,6 +1878,7 @@ class Dictation:
             if not AZURE_ENDPOINT:
                 raise RuntimeError('Set azure_endpoint in the user config or AZURE_OPENAI_ENDPOINT')
             key = api_key()
+            monitor = meeting.speaker_monitor() if self.meeting_button.get_active() else None
             if self.mode == 'cursor':
                 current = focused_accessible()
                 if current is not None and not self.window.has_toplevel_focus():
@@ -1844,7 +1886,8 @@ class Dictation:
                 if bridge('IsTargetFocused') is False and self._restore_target() is False:
                     self.buffer_button.set_active(True)
                     self.status.set_text('No caret target · using Buffer')
-            self.session = Session(self.mode)
+            self.session = Session(self.mode, meeting_mode=monitor is not None)
+            self.session.speaker_monitor = monitor
             self.delivery_error = False
             self.stop_event = threading.Event()
             self.cancel_event = threading.Event()
@@ -1862,6 +1905,7 @@ class Dictation:
             self.timing_timer = GLib.timeout_add(200, self._update_timing)
             self.audio_loop = None
             self.audio_proc = None
+            self.speaker_proc = None
             self.voice_frames = 0
             self.segment_successes = set()
             self._open_top_right()
@@ -1869,24 +1913,29 @@ class Dictation:
             if self.mode == 'cursor':
                 GLib.timeout_add(150, self._restore_after_show)
             self.toggle_button.set_label('Stop · F4')
+            self.meeting_button.set_sensitive(False)
             self.history_button.set_sensitive(False)
             self.recording_dot.get_style_context().add_class('ld-dot-active')
             self._set_wave_processing(False)
             self._set_wave_active(True)
-            self.status.set_text('Recording · F4 to transcribe')
+            self.status.set_text('Meeting recording · F4 to transcribe' if monitor else
+                                 'Recording · F4 to transcribe')
             self.live.set_text('')
             self.live.get_style_context().remove_class('ld-segment-saved')
             self.worker = threading.Thread(target=self._run_thread,
                                            args=(key, self.session, self.stop_event, self.cancel_event),
                                            daemon=True)
-            if self.music_button.get_active():
+            if self.music_button.get_active() and monitor is None:
                 self._pause_music()
             self.worker.start()
-            self.mic_warning_timer = GLib.timeout_add(7000, self._check_initial_voice, self.session)
+            if monitor is None:
+                self.mic_warning_timer = GLib.timeout_add(7000, self._check_initial_voice,
+                                                         self.session)
         except Exception as error:
             self._dismiss_mic_warning()
             self._resume_music()
             self.history_button.set_sensitive(True)
+            self.meeting_button.set_sensitive(True)
             self.status.set_text(f'Start failed: {error}')
 
     def _cancel_recording(self, *_args):
@@ -1911,12 +1960,12 @@ class Dictation:
             loop.call_soon_threadsafe(self._terminate_microphone)
 
     def _terminate_microphone(self):
-        proc = self.audio_proc
-        if proc is not None and proc.returncode is None:
-            try:
-                proc.terminate()
-            except ProcessLookupError:
-                pass
+        for proc in (self.audio_proc, getattr(self, 'speaker_proc', None)):
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
 
     def _run_thread(self, key, session, stop, cancel):
         result = 'complete'
@@ -1931,7 +1980,10 @@ class Dictation:
         join_uncertain = False
         try:
             try:
-                pcm = asyncio.run(self._capture(key, session, stop, segments))
+                if session.meeting_mode:
+                    meeting_pcm = asyncio.run(self._capture_meeting(session, stop))
+                else:
+                    pcm = asyncio.run(self._capture(key, session, stop, segments))
             finally:
                 GLib.idle_add(self._resume_music)
             session.close_audio()
@@ -1940,7 +1992,11 @@ class Dictation:
                 session.event('cancelled')
             else:
                 transcription_started = time.monotonic()
-                if segments:
+                if session.meeting_mode:
+                    transcript, azure_seconds = self._transcribe_meeting(
+                        key, session, meeting_pcm)
+                    join_uncertain = getattr(session, 'meeting_incomplete', False)
+                elif segments:
                     duration = len(pcm) / PCM_BYTES_PER_SECOND
                     tail_start = max(0, segments[-1]['end'] - 2 * SEGMENT_OVERLAP_SECONDS)
                     tail_audio = pcm[int(tail_start * PCM_BYTES_PER_SECOND):]
@@ -1981,8 +2037,13 @@ class Dictation:
                     transcript, azure_seconds = self._transcribe_file(key, session)
                 transcription_seconds = time.monotonic() - transcription_started
                 session.set_transcript(transcript)
-                plan = delivery_plan(transcript, session.allow_hold,
-                                     session.format_requested, session.grammar_requested)
+                plan = ({'message': normalize_transcript_for_display(transcript),
+                         'cue': None, 'format_requested': False,
+                         'grammar_requested': False, 'format_error': None,
+                         'grammar_error': None, 'grammar_seconds': None}
+                        if session.meeting_mode else
+                        delivery_plan(transcript, session.allow_hold,
+                                      session.format_requested, session.grammar_requested))
                 plan['join_uncertain'] = join_uncertain
                 session.format_requested = plan['format_requested']
                 session.grammar_requested = plan['grammar_requested']
@@ -2064,6 +2125,7 @@ class Dictation:
                             plan, metrics):
         if self.session is not session:
             return
+        self.last_meeting = session.meeting_mode
         self.clipboard_snapshot = None
         if self.delivery_started is not None:
             self.delivery_seconds = time.monotonic() - self.delivery_started
@@ -2181,6 +2243,103 @@ class Dictation:
             self.audio_proc = None
             self.audio_loop = None
         return bytes(pcm)
+
+    async def _capture_meeting(self, session, stop):
+        """Read both PulseAudio sources concurrently; retain each original WAV."""
+        self.audio_loop = asyncio.get_running_loop()
+        processes = []
+        started = time.monotonic()
+        offsets = []
+        try:
+            for device, attribute in ((None, 'audio_proc'),
+                                      (session.speaker_monitor, 'speaker_proc')):
+                command = ['parec', '--raw', '--format=s16le', '--rate=24000',
+                           '--channels=1']
+                if device is not None:
+                    command.append('--device=' + device)
+                proc = await asyncio.create_subprocess_exec(
+                    *command, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL)
+                offsets.append(time.monotonic() - started)
+                setattr(self, attribute, proc)
+                processes.append(proc)
+            session.meeting_offsets = offsets
+
+            async def read_source(proc, audio, microphone):
+                pcm = bytearray()
+                while not stop.is_set():
+                    try:
+                        chunk = await asyncio.wait_for(proc.stdout.read(4800), .5)
+                    except asyncio.TimeoutError:
+                        continue
+                    if not chunk:
+                        if stop.is_set():
+                            break
+                        raise RuntimeError(('Microphone' if microphone else 'Speaker') +
+                                           ' capture stopped')
+                    audio.writeframesraw(chunk)
+                    pcm.extend(chunk)
+                    if microphone:
+                        rms = audioop.rms(chunk[:len(chunk) & ~1], 2)
+                        level = min(1.0, max(0.0, (rms - 75) / 550))
+                        GLib.idle_add(self._set_wave_level, session, level, rms)
+                return bytes(pcm)
+
+            return await asyncio.gather(
+                read_source(self.audio_proc, session.audio, True),
+                read_source(self.speaker_proc, session.speaker_audio, False))
+        finally:
+            self._terminate_microphone()
+            for proc in processes:
+                try:
+                    await asyncio.wait_for(proc.wait(), 2)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+            self.audio_proc = self.speaker_proc = self.audio_loop = None
+
+    def _transcribe_meeting(self, key, session, tracks):
+        turns = []
+        for index, (label, pcm, threshold) in enumerate(
+                (('You', tracks[0], 65), ('Others', tracks[1], 45))):
+            for start, end, audio in meeting.speech_turns(
+                    pcm, threshold, session.meeting_offsets[index]):
+                turns.append((start, end, label, audio))
+        if not turns:
+            raise RuntimeError('No speech found in either meeting audio source')
+        session.event('meeting_turns', count=len(turns))
+        folder = session.path / 'segments'
+        folder.mkdir(mode=0o700, exist_ok=True)
+
+        def transcribe(index, turn):
+            start, end, label, audio = turn
+            stem = f'{index + 1:04d}-{label.lower()}-{start:08.1f}'
+            path = folder / (stem + '.wav')
+            meeting.write_wav(path, audio)
+            try:
+                text, elapsed = self._transcribe_audio_path(key, path, timeout=90)
+            except Exception:
+                try:
+                    text, elapsed = self._transcribe_audio_path(key, path, timeout=90)
+                except Exception as error:
+                    session.event('meeting_turn_error', number=index + 1,
+                                  source=label, start=start, end=end, message=str(error))
+                    text, elapsed = '[audio could not be transcribed]', 0.0
+            atomic_text(folder / (stem + '.txt'), text + '\n')
+            session.event('meeting_turn_saved', number=index + 1, source=label,
+                          start=start, end=end, characters=len(text))
+            return start, label, text, elapsed
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(pool.map(transcribe, range(len(turns)), turns))
+        session.meeting_incomplete = any(
+            text == '[audio could not be transcribed]' for
+            _start, _label, text, _elapsed in results)
+        transcript = meeting.render_transcript(
+            [(start, label, text) for start, label, text, _elapsed in results])
+        if not transcript:
+            raise RuntimeError('No words recognized in the meeting audio')
+        return transcript, sum(elapsed for _start, _label, _text, elapsed in results)
 
     def _transcribe_file(self, key, session):
         audio_path = session.path / 'audio.wav'
@@ -2307,7 +2466,7 @@ class Dictation:
             self.status.set_text('Please review this dictation')
         send_after = should_press_enter(session.enter_mode, cue,
                                         plan['format_requested'], plan.get('join_uncertain'))
-        if self.mode == 'buffer':
+        if getattr(session, 'meeting_mode', False) or self.mode == 'buffer':
             buffer = self.text.get_buffer()
             buffer.insert(buffer.get_end_iter(), message)
             metrics['delivery_method'] = 'buffer'
@@ -2400,15 +2559,18 @@ class Dictation:
         self._set_wave_active(False)
         self.toggle_button.set_label('Start · F4')
         self.toggle_button.set_sensitive(True)
+        self.meeting_button.set_sensitive(True)
         self.history_button.set_sensitive(True)
         self._set_cancel_visible(False)
         if result == 'complete':
             if not self.delivery_error:
-                self.status.set_text('Saved · F4 to start again')
-            if self.mode == 'cursor' and not self.delivery_error:
+                self.status.set_text('Meeting saved · copy from Buffer or History' if
+                                     self.last_meeting else 'Saved · F4 to start again')
+            if self.mode == 'cursor' and not self.delivery_error and not self.last_meeting:
                 self.close_timer = GLib.timeout_add(3000, self._hide_completed)
         elif result == 'cancelled':
-            self.status.set_text('Ready · F4 to start')
+            self.status.set_text('Meeting · F4 to start' if self.meeting_button.get_active()
+                                 else 'Ready · F4 to start')
         self._schedule_audio_cleanup()
         return False
 
