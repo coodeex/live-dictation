@@ -26,6 +26,8 @@ import unicodedata
 import wave
 import meeting
 import meeting_cleanup
+import meeting_gemini
+import gemini_api
 
 import gi
 gi.require_version('Gtk', '3.0')
@@ -217,7 +219,7 @@ def prune_old_audio(history_root, now=None, protected_session=None):
     for session in sessions:
         if session == protected_session or session.is_symlink() or not session.is_dir():
             continue
-        for folder in (session, session / 'segments'):
+        for folder in (session, session / 'segments', session / 'gemini'):
             if folder.is_symlink() or not folder.is_dir():
                 continue
             try:
@@ -427,8 +429,11 @@ def history_page(page, root=HISTORY, timings_path=TIMINGS):
             metadata = json.loads((path / 'metadata.json').read_text(encoding='utf-8'))
             displayed = path / 'formatted.txt'
             if isinstance(metadata, dict) and metadata.get('meeting_mode'):
+                gemini = path / 'meeting-gemini.txt'
                 cleaned = path / 'meeting-clean.txt'
-                if cleaned.is_file():
+                if gemini.is_file():
+                    displayed = gemini
+                elif cleaned.is_file():
                     displayed = cleaned
             if not displayed.is_file():
                 displayed = path / 'grammar.txt'
@@ -452,6 +457,8 @@ def history_page(page, root=HISTORY, timings_path=TIMINGS):
         except (TypeError, ValueError):
             stamp = dt.datetime.fromtimestamp(path.stat().st_mtime).astimezone()
         items.append({'transcript': transcript, 'started': stamp,
+                      'gemini_files': (path / 'gemini' if metadata.get('meeting_mode') and
+                                       (path / 'gemini').is_dir() else None),
                       'recording_seconds': recording,
                       'processing_seconds': timing.get('processing_seconds'),
                       'transcription_seconds': timing.get('transcription_seconds'),
@@ -1030,6 +1037,12 @@ class Dictation:
         actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         card.pack_start(actions, False, False, 0)
         actions.pack_start(Gtk.Box(), True, True, 0)
+        if item['gemini_files'] is not None:
+            files = Gtk.Button(label='Gemini files')
+            files.get_style_context().add_class('ld-ghost')
+            files.connect('clicked', lambda *_: Gio.AppInfo.launch_default_for_uri(
+                item['gemini_files'].as_uri(), None))
+            actions.pack_start(files, False, False, 0)
         copy = Gtk.Button(label='Copy')
         copy.get_style_context().add_class('ld-ghost')
         copy.connect('clicked', self._copy_history, item['transcript'])
@@ -2207,6 +2220,9 @@ class Dictation:
             self.delivery_seconds = time.monotonic() - self.delivery_started
         try:
             session.finish(result)
+            if session.meeting_mode and result == 'complete':
+                threading.Thread(target=self._prepare_gemini_export,
+                                 args=(session.path,), daemon=True).start()
         except Exception as error:
             self.delivery_error = True
             self.status.set_text(f'Could not save session: {error}')
@@ -2805,6 +2821,19 @@ class Dictation:
             print(f'Audio cleanup: removed {removed} files ({bytes_removed} bytes); '
                   f'{errors} errors', file=sys.stderr)
         return False
+
+    @staticmethod
+    def _prepare_gemini_export(session_path):
+        try:
+            meeting_gemini.prepare(session_path)
+            try:
+                key = gemini_api.api_key()
+            except RuntimeError:
+                return  # Manual upload remains available without an API key.
+            gemini_api.transcribe_parts(session_path, key)
+            meeting_gemini.merge(session_path)
+        except Exception as error:
+            print(f'Could not prepare Gemini meeting files: {error}', file=sys.stderr)
 
 
 if __name__ == '__main__':

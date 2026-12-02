@@ -31,14 +31,15 @@ class AudioCleanupTests(unittest.TestCase):
             full = self.make_file(session / 'audio.wav', old, b'12345')
             segment = self.make_file(session / 'segments' / '001.wav', old, b'123')
             mp3 = self.make_file(session / 'segments' / '002.mp3', old, b'12')
+            gemini_audio = self.make_file(session / 'gemini' / 'part-01.mp3', old, b'1234')
             recent = self.make_file(session / 'segments' / '003.wav', current)
             transcript = self.make_file(session / 'transcript.txt', old, b'keep text')
             segment_text = self.make_file(session / 'segments' / '001.txt', old)
             metadata = self.make_file(session / 'metadata.json', old)
             events = self.make_file(session / 'events.jsonl', old)
 
-            self.assertEqual(app.prune_old_audio(root, now=self.NOW), (3, 10, 0))
-            for path in (full, segment, mp3):
+            self.assertEqual(app.prune_old_audio(root, now=self.NOW), (4, 14, 0))
+            for path in (full, segment, mp3, gemini_audio):
                 self.assertFalse(path.exists())
             for path in (recent, transcript, segment_text, metadata, events):
                 self.assertTrue(path.exists())

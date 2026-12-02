@@ -32,6 +32,8 @@ Set `azure_endpoint` to your Azure OpenAI resource URL and `deployment` to your 
 
 Meeting transcripts also use `format_deployment` for an optional cleanup pass that merges speaker bleed and keeps a separate raw transcript. Set `meeting_cleanup_enabled` to `false` to skip it. Meeting mode pins the current default microphone source at the start; set `meeting_microphone_source` to a specific PulseAudio/PipeWire source name if you want to use another microphone.
 
+For optional Gemini API meeting transcription and a manual upload path with speaker labels and timestamps, see [Meeting transcripts with Gemini](MEETINGS_WITH_GEMINI.md). Its key is stored separately from Azure credentials.
+
 ```bash
 install -m 600 /dev/null ~/.config/live-dictation/azure.env
 ${EDITOR:-nano} ~/.config/live-dictation/azure.env

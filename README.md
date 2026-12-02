@@ -30,3 +30,5 @@ The panel opens at the top right of your primary monitor. Drag it elsewhere whil
 - **Choose when to press Enter.** Keep automatic Enter on, tap once for a single unsent draft, or tap twice to turn it off until you turn it back on. **“Hold”** keeps a draft when automatic Enter is on; **“boom”** sends when it is off.
 - **Find it again.** Browse and copy past transcripts in the popup. Text and timing history stay on your machine; audio older than three days is cleared after dictation.
 - **Capture a meeting.** Switch on **Meeting** to record your microphone and computer output separately. Longer speech sections are saved while you talk; a second pass merges speaker bleed into a cleaner transcript for Buffer and History while preserving the raw text. Local audio checkpoints protect an interrupted meeting.
+
+For a full meeting transcript with named speakers and timestamps, use the [Gemini meeting workflow](docs/MEETINGS_WITH_GEMINI.md). It prepares short audio files and copyable prompts for manual upload, or transcribes them in the background when you add a Gemini API key.

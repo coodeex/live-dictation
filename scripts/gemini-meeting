@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Prepare, transcribe, and assemble a saved meeting with Gemini."""
+import argparse
+import json
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+import app
+import gemini_api
+import meeting_gemini
+
+
+def session_path(name):
+    if name != 'latest':
+        path = app.HISTORY / pathlib.Path(name).name
+        if not path.is_dir():
+            raise ValueError(f'Meeting not found: {name}')
+        return path
+    for path in sorted(app.HISTORY.iterdir(), reverse=True):
+        if not path.is_dir() or not (path / 'metadata.json').is_file():
+            continue
+        metadata = json.loads((path / 'metadata.json').read_text(encoding='utf-8'))
+        if metadata.get('meeting_mode') and metadata.get('status') == 'complete':
+            return path
+    raise ValueError('No completed meeting found')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('prepare', 'transcribe', 'merge', 'status'))
+    parser.add_argument('session', nargs='?', default='latest')
+    parser.add_argument('--force', action='store_true',
+                        help='Replace existing Gemini API transcript parts')
+    args = parser.parse_args()
+    try:
+        path = session_path(args.session)
+        if args.action in ('prepare', 'transcribe'):
+            meeting_gemini.prepare(path)
+            print(f'Audio and prompts: {path / "gemini"}', flush=True)
+        if args.action == 'transcribe':
+            gemini_api.transcribe_parts(path, gemini_api.api_key(), force=args.force,
+                progress=lambda number, total, state: print(
+                    f'Part {number}/{total}: {state}', flush=True))
+            args.action = 'merge'
+        if args.action == 'merge':
+            meeting_gemini.merge(path)
+            print(f'Timestamped transcript: {path / "meeting-gemini.txt"}')
+            print(f'Speaker review: {path / "gemini/speaker-review.txt"}')
+        if args.action == 'status':
+            export = path / 'gemini'
+            if not (export / 'manifest.json').is_file():
+                print('Gemini export is not prepared yet')
+                return
+            manifest = json.loads((export / 'manifest.json').read_text())
+            for part in manifest['parts']:
+                stem = f'part-{part["number"]:02d}'
+                print(f'{stem}: {meeting_gemini.clock(part["start_seconds"])}–'
+                      f'{meeting_gemini.clock(part["end_seconds"])}; '
+                      f'{"transcribed" if (export / (stem + ".txt")).is_file() else "pending"}')
+    except (OSError, RuntimeError, ValueError) as error:
+        parser.exit(1, f'{error}\n')
+
+
+if __name__ == '__main__':
+    main()
