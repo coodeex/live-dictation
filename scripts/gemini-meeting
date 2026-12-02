@@ -39,16 +39,29 @@ def main():
             meeting_gemini.prepare(path)
             print(f'Audio and prompts: {path / "gemini"}', flush=True)
         if args.action == 'transcribe':
+            meeting_gemini.prepare(
+                path, part_seconds=meeting_gemini.API_PART_SECONDS,
+                overlap_seconds=meeting_gemini.API_OVERLAP_SECONDS,
+                export_name='gemini/api')
             gemini_api.transcribe_parts(path, gemini_api.api_key(), force=args.force,
                 progress=lambda number, total, state: print(
                     f'Part {number}/{total}: {state}', flush=True))
             args.action = 'merge'
         if args.action == 'merge':
-            meeting_gemini.merge(path)
+            api_manifest = path / 'gemini/api/manifest.json'
+            api_ready = False
+            if api_manifest.is_file():
+                api_parts = json.loads(api_manifest.read_text())['parts']
+                api_ready = all((path / 'gemini/api' /
+                                 f'part-{part["number"]:02d}.txt').is_file()
+                                for part in api_parts)
+            export_name = 'gemini/api' if api_ready else 'gemini'
+            meeting_gemini.merge(path, export_name=export_name)
             print(f'Timestamped transcript: {path / "meeting-gemini.txt"}')
-            print(f'Speaker review: {path / "gemini/speaker-review.txt"}')
+            print(f'Speaker review: {path / export_name / "speaker-review.txt"}')
         if args.action == 'status':
-            export = path / 'gemini'
+            export = (path / 'gemini/api' if (path / 'gemini/api/manifest.json').is_file()
+                      else path / 'gemini')
             if not (export / 'manifest.json').is_file():
                 print('Gemini export is not prepared yet')
                 return

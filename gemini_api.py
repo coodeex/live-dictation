@@ -14,7 +14,8 @@ import meeting_gemini
 
 API = 'https://generativelanguage.googleapis.com/v1beta'
 UPLOAD = 'https://generativelanguage.googleapis.com/upload/v1beta/files'
-MODEL = 'gemini-3.5-transcribe'
+MODEL = 'gemini-3.8-flash'
+FALLBACK_MODEL = 'gemini-3.5-transcribe'
 
 
 def api_key(key_file=None):
@@ -31,7 +32,7 @@ def api_key(key_file=None):
             continue
         name, value = line.split('=', 1)
         if name.strip() in ('GEMINI_API_KEY', 'GOOGLE_API_KEY') and value.strip():
-            return value.strip().strip('"\'')
+            return value.split(' #', 1)[0].strip().strip('"\'')
     raise RuntimeError(f'No GEMINI_API_KEY in {path}')
 
 
@@ -91,76 +92,104 @@ def delete_file(name, key):
         _json_request(f'{API}/{name}', key, method='DELETE', timeout=30)
 
 
-def transcribe_file(file_info, key):
-    payload = {
-        'model': f'models/{MODEL}',
-        'input': [{'type': 'file', 'file_uri': file_info['uri']}],
+def transcribe_file(file_info, key, part):
+    """Ask multimodal Gemini for the same complete transcript as the manual flow."""
+    payload = {'contents': [{'role': 'user', 'parts': [
+        {'text': meeting_gemini.part_prompt(part)},
+        {'file_data': {'mime_type': file_info.get('mimeType') or 'audio/mpeg',
+                       'file_uri': file_info['uri']}}]}],
+        'generationConfig': {'temperature': 0}}
+    result, _headers = _json_request(f'{API}/models/{MODEL}:generateContent', key,
+                                     method='POST', payload=payload, timeout=600)
+    return result
+
+
+def transcribe_dedicated(file_info, key):
+    payload = {'model': FALLBACK_MODEL,
+        'input': [{'type': 'audio', 'uri': file_info['uri'],
+                   'mime_type': file_info.get('mimeType') or 'audio/mpeg'}],
         'generation_config': {'transcription_config': {
             'language_codes': [],
             'mode': {'type': 'verbatim', 'diarization_mode': 'speaker',
                      'timestamp_granularities': ['word']}}}}
-    result, _headers = _json_request(f'{API}/interactions', key, method='POST',
-                                     payload=payload, timeout=600)
+    response, _headers = _json_request(f'{API}/interactions', key, method='POST',
+                                       payload=payload, timeout=600)
     for _ in range(60):
-        status = result.get('status', 'completed')
-        if status == 'completed':
-            return result
-        if status in ('failed', 'cancelled'):
-            raise RuntimeError(f'Gemini transcription {status}')
-        identifier = result.get('id')
+        if response.get('status', 'completed') == 'completed':
+            return response
+        if response.get('status') in ('failed', 'cancelled'):
+            raise RuntimeError(f'Dedicated Gemini {response["status"]}')
+        identifier = response.get('id')
         if not identifier or not identifier.startswith('interactions/'):
-            raise RuntimeError('Gemini returned an unpollable transcription response')
+            raise RuntimeError('Dedicated Gemini response cannot be polled')
         time.sleep(5)
-        result, _headers = _json_request(f'{API}/{identifier}', key, timeout=60)
-    raise RuntimeError('Gemini transcription did not finish within five minutes')
+        response, _headers = _json_request(f'{API}/{identifier}', key, timeout=60)
+    raise RuntimeError('Dedicated Gemini transcription timed out')
 
 
-def word_annotations(response):
-    words = []
-    for step in response.get('steps', []):
-        for content in step.get('content', []):
-            for item in content.get('annotations', []):
-                if item.get('type') == 'word_info' and item.get('text'):
-                    words.append(item)
-    return words
-
-
-def _seconds(offset):
-    match = re.fullmatch(r'(\d+(?:\.\d+)?)s', offset or '')
-    if match is None:
-        raise ValueError(f'Unexpected Gemini timestamp: {offset!r}')
-    return float(match.group(1))
+def transcript_from_dedicated(response):
+    words = [item for step in response.get('steps', [])
+             for content in step.get('content', [])
+             for item in content.get('annotations', [])
+             if item.get('type') == 'word_info' and item.get('text')]
+    if not words:
+        raise RuntimeError('Dedicated Gemini returned no timestamped words')
+    turns = []
+    last_offset = 0.0
+    for word in words:
+        start = float(word['start_offset'].removesuffix('s'))
+        end = float(word.get('end_offset', word['start_offset']).removesuffix('s'))
+        last_offset = max(last_offset, end)
+        raw_speaker = word.get('speaker') or ''
+        index = re.fullmatch(r'spk:(\d+)', raw_speaker)
+        numbered = re.fullmatch(r'spk_(\d+)', raw_speaker)
+        speaker = (f'Speaker {int(index.group(1)) + 1}' if index else
+                   f'Speaker {numbered.group(1)}' if numbered else 'Unattributed')
+        if (not turns or turns[-1]['speaker'] != speaker or
+                start - turns[-1]['last'] > 2.5 or
+                start - turns[-1]['start'] >= 25):
+            turns.append({'start': start, 'last': end, 'speaker': speaker, 'words': []})
+        turns[-1]['words'].append(word['text'].strip())
+        turns[-1]['last'] = end
+    lines = []
+    for turn in turns:
+        spoken = re.sub(r'\s+([,.!?;:])', r'\1', ' '.join(turn['words']))
+        lines.append(f'[{meeting_gemini.clock(turn["start"])}] '
+                     f'{turn["speaker"]}: {spoken}')
+    return '\n'.join(lines) + '\n', last_offset
 
 
 def transcript_from_response(response):
-    words = word_annotations(response)
-    if not words:
-        raise RuntimeError('Gemini returned no timestamped speaker words')
-    turns = []
-    for word in words:
-        at = _seconds(word.get('start_offset'))
-        speaker = word.get('speaker') or 'Unattributed'
-        speaker = re.sub(r'^spk_(\d+)$', r'Speaker \1', speaker)
-        value = word['text'].strip()
-        if not value:
-            continue
-        if not turns or speaker != turns[-1]['speaker'] or at - turns[-1]['last'] > 2.5 or (
-                at - turns[-1]['start'] >= 25):
-            turns.append({'start': at, 'last': at, 'speaker': speaker, 'words': []})
-        turns[-1]['words'].append(value)
-        turns[-1]['last'] = at
-    lines = []
-    for turn in turns:
-        text = ' '.join(turn['words'])
-        text = re.sub(r'\s+([,.!?;:])', r'\1', text)
-        lines.append(f'[{meeting_gemini.clock(turn["start"])}] {turn["speaker"]}: {text}')
-    return '\n'.join(lines) + '\n', max(_seconds(word.get('end_offset') or
-                                                word.get('start_offset')) for word in words)
+    candidates = response.get('candidates') or []
+    if not candidates:
+        raise RuntimeError('Gemini returned no meeting transcript')
+    first = candidates[0]
+    if first.get('finishReason') not in (None, 'STOP'):
+        raise RuntimeError(f'Gemini stopped early: {first["finishReason"]}')
+    raw = '\n'.join(part.get('text', '') for part in
+                    first.get('content', {}).get('parts', []) if part.get('text'))
+    turns = meeting_gemini.parse_part(raw)
+    transcript = '\n'.join(f'[{meeting_gemini.clock(turn["local_seconds"])}] '
+                           f'{turn["speaker"]}: {turn["text"]}' for turn in turns) + '\n'
+    return transcript, turns[-1]['local_seconds']
 
 
-def transcribe_parts(session_path, key, *, force=False, progress=None):
+def validate_coverage(session_path, part, last_turn):
+    if last_turn > part['duration_seconds'] + 10:
+        raise RuntimeError('Gemini timestamps exceed the audio duration')
+    reference = []
+    for path in (session_path / 'segments').glob('turn-*.json'):
+        turn = json.loads(path.read_text(encoding='utf-8'))
+        if part['start_seconds'] <= turn['start'] < part['end_seconds']:
+            reference.append(min(turn['end'], part['end_seconds']))
+    if reference and max(reference) - part['start_seconds'] - last_turn > 25:
+        raise RuntimeError('Gemini response stopped before the saved audio turns')
+
+
+def transcribe_parts(session_path, key, *, export_name='gemini/api', force=False,
+                     progress=None):
     session_path = pathlib.Path(session_path)
-    export = session_path / 'gemini'
+    export = session_path / export_name
     manifest = json.loads((export / 'manifest.json').read_text(encoding='utf-8'))
     for part in manifest['parts']:
         stem = f'part-{part["number"]:02d}'
@@ -171,23 +200,26 @@ def transcribe_parts(session_path, key, *, force=False, progress=None):
             continue
         file_info = upload_audio(export / f'{stem}.mp3', key)
         try:
-            response = transcribe_file(file_info, key)
-            meeting.durable_text(export / f'{stem}-api.json',
-                                 json.dumps(response, ensure_ascii=False) + '\n')
-            transcript, last_word = transcript_from_response(response)
-            if last_word > part['duration_seconds'] + 10:
-                raise RuntimeError(f'{stem} has timestamps beyond its audio duration')
-            # A completed API response can still stop early. Compare its last
-            # word with the saved Azure turn boundaries as a warning gate.
-            last_reference = max((json.loads(path.read_text())['end']
-                                  for path in (session_path / 'segments').glob('turn-*.json')
-                                  if part['start_seconds'] <=
-                                  json.loads(path.read_text())['start'] <
-                                  part['end_seconds']), default=None)
-            if last_reference is not None and (
-                    last_reference - part['start_seconds'] - last_word > 120):
-                raise RuntimeError(f'{stem} may be truncated: final word at '
-                                   f'{meeting_gemini.clock(last_word)}')
+            response = None
+            try:
+                response = transcribe_file(file_info, key, part)
+                transcript, last_turn = transcript_from_response(response)
+                validate_coverage(session_path, part, last_turn)
+                meeting.durable_text(export / f'{stem}-api.json',
+                                     json.dumps(response, ensure_ascii=False) + '\n')
+            except (RuntimeError, ValueError) as first_error:
+                if response is not None:
+                    meeting.durable_text(export / f'{stem}-flash-incomplete.json',
+                                         json.dumps(response, ensure_ascii=False) + '\n')
+                fallback = transcribe_dedicated(file_info, key)
+                meeting.durable_text(export / f'{stem}-dedicated-api.json',
+                                     json.dumps(fallback, ensure_ascii=False) + '\n')
+                try:
+                    transcript, last_turn = transcript_from_dedicated(fallback)
+                    validate_coverage(session_path, part, last_turn)
+                except (RuntimeError, ValueError) as second_error:
+                    raise RuntimeError(f'{stem}: both Gemini models returned incomplete '
+                                       f'results ({first_error}; {second_error})') from second_error
             meeting.durable_text(transcript_path, transcript)
         finally:
             try:

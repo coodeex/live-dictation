@@ -12,6 +12,8 @@ import meeting
 PART_SECONDS = 20 * 60
 OVERLAP_SECONDS = 30
 MAX_PART_SECONDS = 40 * 60
+API_PART_SECONDS = 5 * 60
+API_OVERLAP_SECONDS = 15
 
 
 def clock(seconds):
@@ -75,7 +77,8 @@ def _audio_duration(path):
         return audio.getnframes() / audio.getframerate()
 
 
-def prepare(session_path, *, part_seconds=PART_SECONDS, overlap_seconds=OVERLAP_SECONDS):
+def prepare(session_path, *, part_seconds=PART_SECONDS, overlap_seconds=OVERLAP_SECONDS,
+            export_name='gemini'):
     """Create stereo MP3 parts; left is mic and right is computer audio."""
     session_path = pathlib.Path(session_path)
     metadata = json.loads((session_path / 'metadata.json').read_text(encoding='utf-8'))
@@ -85,10 +88,12 @@ def prepare(session_path, *, part_seconds=PART_SECONDS, overlap_seconds=OVERLAP_
     speaker = session_path / 'speaker.wav'
     duration = min(_audio_duration(microphone), _audio_duration(speaker))
     parts = part_plan(duration, part_seconds, overlap_seconds)
-    export = session_path / 'gemini'
+    if export_name not in ('gemini', 'gemini/api'):
+        raise ValueError('Unknown Gemini export directory')
+    export = session_path / export_name
     if export.is_symlink():
         raise ValueError('Refusing a linked export directory')
-    export.mkdir(mode=0o700, exist_ok=True)
+    export.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(export, 0o700)
     sources = {name: {'size': (session_path / name).stat().st_size,
                       'mtime_ns': (session_path / name).stat().st_mtime_ns}
@@ -142,12 +147,16 @@ def prepare(session_path, *, part_seconds=PART_SECONDS, overlap_seconds=OVERLAP_
 
 LINE = re.compile(
     r'^\s*(?:[-*]\s*)?\[?(\d{1,2}:\d{2}(?::\d{2})?)\]?\s*'
-    r'(?:\*\*)?([^:\n]{1,60})(?:\*\*)?\s*:\s*(.*)$')
+    r'((?:[Ss]peaker|[Pp]uhuja)\s*\d+|You|Others|Unattributed|'
+    r'[A-ZÅÄÖ][a-zåäö]+)\s*:\s*(.*)$')
+STAMP = re.compile(r'^\[(\d{1,2}:\d{2}(?::\d{2})?)\]\s*(.*)$')
+INLINE_STAMP = re.compile(r'(?<!\n)(\[\d{1,2}:\d{2}(?::\d{2})?\]\s*)')
 
 
 def parse_part(text):
     turns = []
-    for raw in text.splitlines():
+    # Gemini sometimes puts every timestamp on a single physical line.
+    for raw in INLINE_STAMP.sub(r'\n\1', text).splitlines():
         line = raw.strip().replace('**', '')
         match = LINE.match(line)
         if match:
@@ -156,6 +165,10 @@ def parse_part(text):
             spoken = match.group(3).strip()
             if spoken:
                 turns.append({'local_seconds': local, 'speaker': speaker, 'text': spoken})
+        elif (stamp := STAMP.match(line)) and stamp.group(2).strip():
+            turns.append({'local_seconds': seconds_from_clock(stamp.group(1)),
+                          'speaker': turns[-1]['speaker'] if turns else 'Unattributed',
+                          'text': stamp.group(2).strip()})
         elif line and turns and not line.startswith(('```', '#')):
             turns[-1]['text'] += ' ' + line
     if not turns:
@@ -163,9 +176,11 @@ def parse_part(text):
     return turns
 
 
-def merge(session_path):
+def merge(session_path, *, export_name='gemini'):
     session_path = pathlib.Path(session_path)
-    export = session_path / 'gemini'
+    if export_name not in ('gemini', 'gemini/api'):
+        raise ValueError('Unknown Gemini export directory')
+    export = session_path / export_name
     manifest = json.loads((export / 'manifest.json').read_text(encoding='utf-8'))
     mapping = json.loads((export / 'speaker-map.json').read_text(encoding='utf-8'))
     combined = []
@@ -180,7 +195,8 @@ def merge(session_path):
             global_seconds = part['start_seconds'] + turn['local_seconds']
             if turn['local_seconds'] > part['duration_seconds'] + 10:
                 raise ValueError(f'Timestamp beyond {stem} duration: {turn["local_seconds"]}')
-            speaker_samples.setdefault((stem, turn['speaker']), turn['text'][:160])
+            speaker_samples.setdefault((stem, turn['speaker']), []).append(
+                (global_seconds, turn['text']))
             if (part['keep_start_seconds'] <= global_seconds < part['keep_end_seconds'] or
                     (part['number'] == len(manifest['parts']) and
                      part['keep_start_seconds'] <= global_seconds == part['keep_end_seconds'])):
@@ -194,7 +210,10 @@ def merge(session_path):
                            for at, speaker, text in combined) + '\n'
     meeting.durable_text(session_path / 'meeting-gemini.txt', transcript)
     review = ['Speaker IDs are local to each part. Fill speaker-map.json to name them.\n']
-    for (stem, speaker), sample in sorted(speaker_samples.items()):
-        review.append(f'{stem} / {speaker}: {sample}')
+    for (stem, speaker), samples in sorted(speaker_samples.items()):
+        review.append(f'{stem} / {speaker}:')
+        for at, spoken in sorted(samples, key=lambda item: len(item[1]),
+                                 reverse=True)[:3]:
+            review.append(f'  [{clock(at)}] {spoken[:160]}')
     meeting.durable_text(export / 'speaker-review.txt', '\n'.join(review) + '\n')
     return transcript

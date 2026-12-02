@@ -1,6 +1,6 @@
 # Meeting transcripts with Gemini
 
-Meeting mode records the microphone and computer output in separate local WAV files. It also saves shorter speech sections as recovery checkpoints. After a completed meeting, Live Dictation prepares numbered stereo MP3 files in `~/.local/share/live-dictation/history/SESSION/gemini/`. The left channel is the microphone; the right channel is computer output. Each file is at most 20 minutes and overlaps the next by 30 seconds. This stays below Gemini's 30-minute limit for timestamped speaker diarization and the requested 40-minute file ceiling.
+Meeting mode records the microphone and computer output in separate local WAV files. It also saves shorter speech sections as recovery checkpoints. After a completed meeting, Live Dictation prepares numbered stereo MP3 files in `~/.local/share/live-dictation/history/SESSION/gemini/`. The left channel is the microphone; the right channel is computer output. Manual-upload files are at most 20 minutes and overlap by 30 seconds. When the API is configured, five-minute files with 15-second overlaps are also prepared in `gemini/api/`. Both stay below the requested 40-minute ceiling.
 
 The existing Azure transcript remains in `transcript.txt`; the optional Azure cleanup remains in `meeting-clean.txt`. Gemini creates `meeting-gemini.txt` without replacing either. Once complete, History prefers the Gemini transcript.
 
@@ -14,7 +14,7 @@ install -m 600 /dev/null ~/.config/live-dictation/gemini.env
 ${EDITOR:-nano} ~/.config/live-dictation/gemini.env
 ```
 
-Put `GEMINI_API_KEY=your-key` in that file. `GEMINI_API_KEY` in the service environment also works. The desktop app then sends each prepared part to the Gemini transcription API in the background after you stop a meeting, saves each response locally, and assembles a timestamped transcript. Files uploaded through the API are deleted from Google's File API after each part. Its 20-minute part size also gives the transcription API a margin under the 30-minute diarization limit. This path uses the `gemini-3.5-transcribe` model and adds Gemini API charges to any Azure meeting transcription already enabled.
+Put `GEMINI_API_KEY=your-key` in that file. `GEMINI_API_KEY` in the service environment also works. The desktop app then sends the five-minute files to the Gemini API in the background after you stop a meeting, using the same explicit speaker-and-timestamp prompt as the manual workflow. It saves each response locally and assembles a timestamped transcript. If a part lacks coverage, it retries that part with Gemini's dedicated transcription model and accepts it only if speaker labels and timestamps reach the saved speech near the end. Files uploaded through the API are deleted from Google's File API after each part. This path adds Gemini API charges to any Azure meeting transcription already enabled.
 
 To process an existing meeting, or resume after a transient API error:
 
@@ -51,6 +51,6 @@ The result is `meeting-gemini.txt` with timestamps measured from the start of th
 
 Run `merge` again after editing the map. Unmapped speakers keep a part-specific label so different people are never silently combined.
 
-The audio files, text, and speaker map live only in local History and are ignored by Git. Original WAV and exported MP3 files older than three days are removed by the app's regular background audio cleanup; the transcripts stay. Prepare and upload an older meeting before that audio expires.
+The audio files, text, and speaker map live only in local History and are ignored by Git. Original WAV and exported MP3 files older than three days are removed by the app's regular background audio cleanup; the transcripts stay. Prepare and upload an older meeting before that audio expires. If the API path was used, edit `gemini/api/speaker-map.json` instead of the manual path's map.
 
-Google's [transcription guide](https://aistudio.google.com/docs/transcribe) documents multilingual recognition, speaker labels, word timestamps, and the 30-minute limit for diarization with timestamps. Speaker separation, echo removal, and exact word timing can still be imperfect, especially with overlapping voices. Review the merged text against the audio before relying on quotations.
+Google's [audio understanding guide](https://ai.google.dev/gemini-api/docs/audio) describes sending audio with a text prompt to a multimodal Gemini model. Speaker separation, echo removal, and prompt-requested timestamps can still be imperfect, especially with overlapping voices. Review the merged text against the audio before relying on quotations.

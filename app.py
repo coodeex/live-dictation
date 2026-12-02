@@ -219,7 +219,8 @@ def prune_old_audio(history_root, now=None, protected_session=None):
     for session in sessions:
         if session == protected_session or session.is_symlink() or not session.is_dir():
             continue
-        for folder in (session, session / 'segments', session / 'gemini'):
+        for folder in (session, session / 'segments', session / 'gemini',
+                       session / 'gemini/api'):
             if folder.is_symlink() or not folder.is_dir():
                 continue
             try:
@@ -2830,8 +2831,12 @@ class Dictation:
                 key = gemini_api.api_key()
             except RuntimeError:
                 return  # Manual upload remains available without an API key.
+            meeting_gemini.prepare(
+                session_path, part_seconds=meeting_gemini.API_PART_SECONDS,
+                overlap_seconds=meeting_gemini.API_OVERLAP_SECONDS,
+                export_name='gemini/api')
             gemini_api.transcribe_parts(session_path, key)
-            meeting_gemini.merge(session_path)
+            meeting_gemini.merge(session_path, export_name='gemini/api')
         except Exception as error:
             print(f'Could not prepare Gemini meeting files: {error}', file=sys.stderr)
 
